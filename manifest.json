@@ -3,7 +3,7 @@
 	"name": "VikiCAD Viewer",
 	"version": "0.1.0",
 	"minAppVersion": "1.4.0",
-	"description": "Aperçu interactif des fichiers STEP (3D) et DWG (2D) directement dans Obsidian, via vikiCAD et LibreDWG.",
-	"author": "Lex",
+	"description": "Aperçu interactif des fichiers de CAO dans une note : STEP en 3D, DWG et DXF en 2D, Gerber et Excellon, schémas Altium.",
+	"author": "Lex Richer",
 	"isDesktopOnly": true
 }

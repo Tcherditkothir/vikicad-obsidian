@@ -34,13 +34,12 @@ et `vikicad-cli` pour les STEP.
 - Un DWG endommagé est signalé comme tel, avec la liste des équivalents
   affichables du même dossier.
 
-## Licences
+## Licence
 
-Le code du plugin est de Lex Richer. Composants tiers :
+**GPL-3.0-or-later** — voir [LICENSE](LICENSE). Même licence que vikiCAD.
+
+Composants tiers redistribués ou utilisés :
 
 - `tools/python-altium/` — GPL, copie vendorisée (voir `README.vendoring.md`)
 - `dxf-viewer` — MPL-2.0 · `three.js` — MIT (dépendances npm)
 - `tools/fonts/DejaVuSans.ttf` — licence DejaVu (libre de redistribution)
-
-La présence de code GPL vendorisé oriente le plugin vers **GPL-3.0**, comme
-vikiCAD ; à confirmer par un fichier `LICENSE` avant toute publication.
