@@ -1,15 +1,77 @@
 import { FileSystemAdapter, FileView, TFile, WorkspaceLeaf } from "obsidian";
-import { readFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { MTLLoader } from "three/examples/jsm/loaders/MTLLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import type VikicadViewerPlugin from "./main";
 import { ConversionError, convertStepToObj } from "./cliBridge";
 import { detectRenderProfile } from "./renderMode";
 
-export const VIEW_TYPE_STEP = "vikicad-step-view";
+export const VIEW_TYPE_MESH3D = "vikicad-mesh3d-view";
 
-export class StepView extends FileView {
+/** Couleur de repli quand le fichier n'en porte aucune. */
+const DEFAULT_COLOR = 0x8ea0b8;
+
+interface LoadedMesh {
+	object: THREE.Group;
+	/** Vrai si les matériaux viennent du fichier : ne pas les écraser. */
+	hasMaterials: boolean;
+	materialCount: number;
+}
+
+/**
+ * Lit un STL directement, sans passer par vikiCAD.
+ *
+ * STLLoader détecte lui-même ASCII ou binaire par le contenu — indispensable :
+ * un STL binaire dont les 80 octets d'en-tête commencent par le mot « solid »
+ * est courant (les 13 STL du coffre sont exactement dans ce cas) et piège toute
+ * détection par préfixe. Le format ne porte aucune couleur, jamais.
+ */
+function loadStl(absPath: string): LoadedMesh {
+	const buf = readFileSync(absPath);
+	// Vue exacte sur les octets du Buffer : buf.buffer peut être un pool partagé
+	// plus grand, donc le décalage et la longueur sont obligatoires.
+	const view = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+	const geometry = new STLLoader().parse(view);
+	const group = new THREE.Group();
+	group.add(new THREE.Mesh(geometry));
+	return { object: group, hasMaterials: false, materialCount: 0 };
+}
+
+/**
+ * Lit l'OBJ produit par vikiCAD, avec son `.mtl` voisin s'il existe.
+ *
+ * vikiCAD n'écrit le `.mtl` que si le modèle a des couleurs, donc son absence
+ * est une information, pas une panne.
+ */
+function loadObjWithMaterials(objPath: string): LoadedMesh {
+	const objText = readFileSync(objPath, "utf-8");
+	const loader = new OBJLoader();
+	let materialCount = 0;
+
+	const mtlPath = objPath.replace(/\.obj$/i, ".mtl");
+	if (existsSync(mtlPath)) {
+		const creator = new MTLLoader().parse(readFileSync(mtlPath, "utf-8"), "");
+		creator.preload();
+		loader.setMaterials(creator);
+		materialCount = Object.keys(creator.materialsInfo ?? {}).length;
+	}
+
+	return { object: loader.parse(objText), hasMaterials: materialCount > 0, materialCount };
+}
+
+/**
+ * Vue 3D interactive, pour deux chemins bien différents :
+ *
+ * - **STL** : lu DIRECTEMENT par three.js, sans conversion et sans vikicad-cli.
+ *   C'est le seul format 3D qui marche donc sur toutes les machines de Lex,
+ *   pas seulement là où vikiCAD est installé.
+ * - **STEP** : converti en OBJ par `vikicad-cli`, avec son `.mtl` voisin quand
+ *   le modèle a des couleurs (vikiCAD les lit désormais du STEP via XCAF).
+ */
+export class Mesh3dView extends FileView {
 	private plugin: VikicadViewerPlugin;
 	private renderer: THREE.WebGLRenderer | null = null;
 	private scene: THREE.Scene | null = null;
@@ -25,7 +87,7 @@ export class StepView extends FileView {
 	}
 
 	getViewType(): string {
-		return VIEW_TYPE_STEP;
+		return VIEW_TYPE_MESH3D;
 	}
 
 	getIcon(): string {
@@ -89,41 +151,61 @@ export class StepView extends FileView {
 			return;
 		}
 		const sourceAbsPath = adapter.getFullPath(file.path);
-		const cacheDir = this.plugin.getCacheDir();
+		const isStl = file.extension.toLowerCase() === "stl";
 
-		this.showStatus("Conversion STEP → OBJ via vikiCAD…", false);
-
-		let objPath: string;
-		try {
-			const result = await convertStepToObj(this.plugin.toolPaths(), sourceAbsPath, cacheDir, { force });
-			objPath = result.outputPath;
-		} catch (e) {
+		// Chargement AVANT de vider le conteneur : un échec doit laisser le
+		// message d'erreur en place, pas une vue blanche.
+		let loaded: LoadedMesh;
+		if (isStl) {
+			try {
+				loaded = loadStl(sourceAbsPath);
+			} catch (e) {
+				this.showStatus("Échec de lecture du STL.", true, String(e));
+				return;
+			}
+		} else {
+			this.showStatus("Conversion STEP → OBJ via vikiCAD…", false);
+			let objPath: string;
+			try {
+				const result = await convertStepToObj(this.plugin.toolPaths(), sourceAbsPath, this.plugin.getCacheDir(), {
+					force,
+				});
+				objPath = result.outputPath;
+			} catch (e) {
+				if (token !== this.renderToken) return;
+				const err = e as ConversionError;
+				this.showStatus(
+					"Échec de la conversion STEP → OBJ.",
+					true,
+					`${err.message}\n\n${err.log ?? ""}\n\nVérifie le chemin de vikicad-cli dans les réglages du plugin (VikiCAD Viewer).`
+				);
+				return;
+			}
 			if (token !== this.renderToken) return;
-			const err = e as ConversionError;
-			this.showStatus(
-				"Échec de la conversion STEP → OBJ.",
-				true,
-				`${err.message}\n\n${err.log ?? ""}\n\nVérifie le chemin de vikicad-cli dans les réglages du plugin (VikiCAD Viewer).`
-			);
-			return;
+			try {
+				loaded = loadObjWithMaterials(objPath);
+			} catch (e) {
+				this.showStatus("Échec de lecture du fichier OBJ converti.", true, String(e));
+				return;
+			}
 		}
 		if (token !== this.renderToken) return;
-
-		let objText: string;
-		try {
-			objText = readFileSync(objPath, "utf-8");
-		} catch (e) {
-			this.showStatus("Échec de lecture du fichier OBJ converti.", true, String(e));
-			return;
-		}
 
 		const container = this.contentEl;
 		container.empty();
 		container.addClass("vikicad-view-container");
 
 		const toolbar = container.createDiv({ cls: "vikicad-toolbar" });
-		const refreshBtn = toolbar.createEl("button", { text: "⟳ Reconvertir" });
+		// Un STL n'est pas converti : il n'y a rien à refaire, seulement à relire.
+		const refreshBtn = toolbar.createEl("button", { text: isStl ? "⟳ Recharger" : "⟳ Reconvertir" });
 		refreshBtn.onclick = () => void this.render(true);
+		toolbar.createSpan({
+			cls: "vikicad-muted",
+			text:
+				loaded.materialCount > 0
+					? `${loaded.materialCount} matière(s) lue(s) du fichier`
+					: "aucune couleur dans le fichier",
+		});
 
 		const scene = new THREE.Scene();
 		scene.background = new THREE.Color(0x2b2b2e);
@@ -164,18 +246,18 @@ export class StepView extends FileView {
 		fill.position.set(-2, -1, -1.5);
 		scene.add(fill);
 
-		let object: THREE.Group;
-		try {
-			object = new OBJLoader().parse(objText);
-		} catch (e) {
-			this.showStatus("Échec du chargement du maillage OBJ.", true, String(e));
-			return;
-		}
-
-		const material = new THREE.MeshStandardMaterial({ color: 0x8ea0b8, metalness: 0.15, roughness: 0.65 });
+		const object = loaded.object;
+		// Repli SEULEMENT là où le fichier ne dit rien. L'ancienne version
+		// écrasait inconditionnellement le matériau, ce qui rendait tout gris
+		// même quand le .mtl portait les bonnes couleurs.
+		const fallback = new THREE.MeshStandardMaterial({
+			color: DEFAULT_COLOR,
+			metalness: 0.15,
+			roughness: 0.65,
+		});
 		object.traverse((child) => {
 			if (child instanceof THREE.Mesh) {
-				child.material = material;
+				if (!loaded.hasMaterials) child.material = fallback;
 				const geom = child.geometry;
 				if (!geom.attributes.normal) geom.computeVertexNormals();
 				const edges = new THREE.EdgesGeometry(geom, 25);

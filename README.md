@@ -4,7 +4,8 @@ Ouvre les fichiers de CAO directement dans une note Obsidian, sans quitter le co
 
 | Extensions | Rendu | Outil |
 | --- | --- | --- |
-| `.step` `.stp` | 3D interactif (rotation, zoom) | `vikicad-cli` → OBJ, puis three.js |
+| `.stl` | 3D interactif, **sans aucune conversion** | three.js seul — pas besoin de vikiCAD |
+| `.step` `.stp` | 3D interactif, couleurs comprises | `vikicad-cli` → OBJ+MTL, puis three.js |
 | `.dwg` `.dxf` | 2D natif, traits fins à tout zoom | `dwg2dxf` puis `dxf-viewer` (WebGL) |
 | Gerber, Excellon | 2D, calque seul ou kit complet | `gerbv` |
 | `.schdoc` | schéma Altium | `python-altium` (inclus dans `tools/`) |
@@ -26,6 +27,16 @@ et `vikicad-cli` pour les STEP.
 
 ## Bon à savoir
 
+- **STL ne dépend de rien.** three.js lit le fichier directement, donc les `.stl`
+  s'affichent sur n'importe quelle machine, contrairement aux `.step` qui ont
+  besoin de `vikicad-cli` (Linux seulement pour l'instant). Les deux dialectes
+  (ASCII et binaire) sont reconnus par le contenu : un STL binaire dont
+  l'en-tête commence par le mot `solid` est courant et ne trompe pas le lecteur.
+- **Couleurs des STEP.** vikiCAD lit désormais les couleurs, la transparence et
+  les noms de pièces du STEP (entités `STYLED_ITEM` / `COLOUR_RGB`) et les
+  transmet dans un `.mtl` à côté de l'OBJ. La barre d'outils indique combien de
+  matières venaient du fichier — « aucune couleur dans le fichier » veut dire que
+  le STEP n'en portait pas (fréquent en AP203), pas qu'elles ont été perdues.
 - **Bouton ⟳ Regen** : recalcule la finesse des courbes pour le zoom courant et
   recentre la précision, comme la commande `REGEN` d'AutoCAD. Il se déclenche
   aussi tout seul ; le comportement est réglable dans les préférences.

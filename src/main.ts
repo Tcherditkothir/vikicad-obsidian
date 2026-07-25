@@ -6,7 +6,7 @@ import { DwgView, VIEW_TYPE_DWG } from "./dwgView";
 import { GerberView, VIEW_TYPE_GERBER } from "./gerberView";
 import { PcbdocView, VIEW_TYPE_PCBDOC } from "./pcbdocView";
 import { SchdocView, VIEW_TYPE_SCHDOC } from "./schdocView";
-import { StepView, VIEW_TYPE_STEP } from "./stepView";
+import { Mesh3dView, VIEW_TYPE_MESH3D } from "./mesh3dView";
 import { guessDefaultSettings, VikicadSettingTab, VikicadViewerSettings } from "./settings";
 
 export default class VikicadViewerPlugin extends Plugin {
@@ -15,13 +15,15 @@ export default class VikicadViewerPlugin extends Plugin {
 	async onload(): Promise<void> {
 		await this.loadSettings();
 
-		this.registerView(VIEW_TYPE_STEP, (leaf: WorkspaceLeaf) => new StepView(leaf, this));
+		this.registerView(VIEW_TYPE_MESH3D, (leaf: WorkspaceLeaf) => new Mesh3dView(leaf, this));
 		this.registerView(VIEW_TYPE_DWG, (leaf: WorkspaceLeaf) => new DwgView(leaf, this));
 		this.registerView(VIEW_TYPE_GERBER, (leaf: WorkspaceLeaf) => new GerberView(leaf, this));
 		this.registerView(VIEW_TYPE_SCHDOC, (leaf: WorkspaceLeaf) => new SchdocView(leaf, this));
 		this.registerView(VIEW_TYPE_PCBDOC, (leaf: WorkspaceLeaf) => new PcbdocView(leaf, this));
 
-		this.tryRegisterExtensions(["step", "stp"], VIEW_TYPE_STEP);
+		// .stl passe par la MÊME vue mais sans conversion : three.js le lit
+		// directement, donc il marche même là où vikiCAD n'est pas installé.
+		this.tryRegisterExtensions(["step", "stp", "stl"], VIEW_TYPE_MESH3D);
 		this.tryRegisterExtensions(["dwg", "dxf"], VIEW_TYPE_DWG);
 		this.tryRegisterExtensions([...GERBER_EXTENSIONS], VIEW_TYPE_GERBER);
 		this.tryRegisterExtensions(["schdoc"], VIEW_TYPE_SCHDOC);
