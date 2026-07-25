@@ -1,0 +1,9 @@
+{
+	"id": "vikicad-viewer",
+	"name": "VikiCAD Viewer",
+	"version": "0.1.0",
+	"minAppVersion": "1.4.0",
+	"description": "Aperçu interactif des fichiers STEP (3D) et DWG (2D) directement dans Obsidian, via vikiCAD et LibreDWG.",
+	"author": "Lex",
+	"isDesktopOnly": true
+}

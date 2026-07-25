@@ -1,0 +1,134 @@
+.vikicad-view-container {
+	width: 100%;
+	height: 100%;
+	position: relative;
+	overflow: hidden;
+	background: var(--background-primary);
+}
+
+.vikicad-view-container canvas {
+	display: block;
+	outline: none;
+}
+
+.vikicad-status {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	flex-direction: column;
+	gap: 0.5em;
+	padding: 2em;
+	text-align: center;
+	color: var(--text-muted);
+}
+
+.vikicad-status.vikicad-status-error {
+	color: var(--text-error);
+}
+
+.vikicad-status pre {
+	max-width: 100%;
+	overflow: auto;
+	background: var(--background-secondary);
+	padding: 0.75em;
+	border-radius: 4px;
+	font-size: 0.8em;
+	text-align: left;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+
+.vikicad-dwg-svg-host {
+	width: 100%;
+	height: 100%;
+	cursor: grab;
+	/* python-altium dessine en currentColor : sur fond blanc forcé, il faut
+	   une couleur de trait sombre même quand le thème Obsidian est sombre. */
+	color: #000;
+}
+
+.vikicad-dwg-svg-host:active {
+	cursor: grabbing;
+}
+
+.vikicad-dwg-svg-host svg {
+	width: 100%;
+	height: 100%;
+	display: block;
+	background: #ffffff;
+}
+
+.vikicad-toolbar {
+	position: absolute;
+	top: 0.5em;
+	right: 0.5em;
+	z-index: 10;
+	display: flex;
+	gap: 0.3em;
+}
+
+.vikicad-toolbar button {
+	font-size: 0.75em;
+	padding: 0.2em 0.5em;
+}
+
+.vikicad-dxf-host {
+	width: 100%;
+	height: 100%;
+	position: relative;
+}
+
+.vikicad-dxf-host canvas {
+	display: block;
+}
+
+.vikicad-status-overlay {
+	pointer-events: none;
+	z-index: 5;
+}
+
+.vikicad-info-panel {
+	padding: 2em;
+	max-width: 46em;
+	margin: 0 auto;
+	overflow-y: auto;
+	height: 100%;
+}
+
+.vikicad-info-panel .vikicad-muted {
+	color: var(--text-muted);
+}
+
+.vikicad-info-panel details {
+	margin-top: 1.5em;
+}
+
+.vikicad-info-panel pre {
+	white-space: pre-wrap;
+	font-size: 0.8em;
+	color: var(--text-muted);
+}
+
+.vikicad-neighbor-list {
+	line-height: 1.8;
+}
+
+.vikicad-warn-badge {
+	color: var(--text-warning, #d08b28);
+	font-size: 0.85em;
+}
+
+.vikicad-settings-status {
+	font-size: 0.85em;
+	margin-top: 0.25em;
+}
+
+.vikicad-settings-status.ok {
+	color: var(--text-success, #4caf50);
+}
+
+.vikicad-settings-status.bad {
+	color: var(--text-error);
+}

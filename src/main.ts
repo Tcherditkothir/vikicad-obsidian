@@ -1,0 +1,87 @@
+import { FileSystemAdapter, Notice, Plugin, WorkspaceLeaf } from "obsidian";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "fs";
+import { join } from "path";
+import { GERBER_EXTENSIONS, ToolPaths } from "./cliBridge";
+import { DwgView, VIEW_TYPE_DWG } from "./dwgView";
+import { GerberView, VIEW_TYPE_GERBER } from "./gerberView";
+import { PcbdocView, VIEW_TYPE_PCBDOC } from "./pcbdocView";
+import { SchdocView, VIEW_TYPE_SCHDOC } from "./schdocView";
+import { StepView, VIEW_TYPE_STEP } from "./stepView";
+import { guessDefaultSettings, VikicadSettingTab, VikicadViewerSettings } from "./settings";
+
+export default class VikicadViewerPlugin extends Plugin {
+	settings!: VikicadViewerSettings;
+
+	async onload(): Promise<void> {
+		await this.loadSettings();
+
+		this.registerView(VIEW_TYPE_STEP, (leaf: WorkspaceLeaf) => new StepView(leaf, this));
+		this.registerView(VIEW_TYPE_DWG, (leaf: WorkspaceLeaf) => new DwgView(leaf, this));
+		this.registerView(VIEW_TYPE_GERBER, (leaf: WorkspaceLeaf) => new GerberView(leaf, this));
+		this.registerView(VIEW_TYPE_SCHDOC, (leaf: WorkspaceLeaf) => new SchdocView(leaf, this));
+		this.registerView(VIEW_TYPE_PCBDOC, (leaf: WorkspaceLeaf) => new PcbdocView(leaf, this));
+
+		this.tryRegisterExtensions(["step", "stp"], VIEW_TYPE_STEP);
+		this.tryRegisterExtensions(["dwg", "dxf"], VIEW_TYPE_DWG);
+		this.tryRegisterExtensions([...GERBER_EXTENSIONS], VIEW_TYPE_GERBER);
+		this.tryRegisterExtensions(["schdoc"], VIEW_TYPE_SCHDOC);
+		this.tryRegisterExtensions(["pcbdoc"], VIEW_TYPE_PCBDOC);
+
+		this.addSettingTab(new VikicadSettingTab(this.app, this));
+	}
+
+	private tryRegisterExtensions(extensions: string[], viewType: string): void {
+		try {
+			this.registerExtensions(extensions, viewType);
+		} catch (e) {
+			new Notice(
+				`VikiCAD Viewer : impossible de prendre en charge .${extensions.join("/.")} ` +
+					`(déjà pris par un autre plugin ?)`
+			);
+			console.error("VikiCAD Viewer registerExtensions failed", extensions, e);
+		}
+	}
+
+	async loadSettings(): Promise<void> {
+		const stored = (await this.loadData()) as Partial<VikicadViewerSettings> | null;
+		const defaults = guessDefaultSettings(this.getVaultBasePath(), this.getPluginDir());
+		this.settings = { ...defaults, ...stored };
+	}
+
+	async saveSettings(): Promise<void> {
+		await this.saveData(this.settings);
+	}
+
+	toolPaths(): ToolPaths {
+		return { ...this.settings };
+	}
+
+	private getVaultBasePath(): string {
+		const adapter = this.app.vault.adapter;
+		if (adapter instanceof FileSystemAdapter) return adapter.getBasePath();
+		return "";
+	}
+
+	private getPluginDir(): string {
+		return join(this.getVaultBasePath(), this.manifest.dir ?? "");
+	}
+
+	getCacheDir(): string {
+		const dir = join(this.getPluginDir(), "cache");
+		mkdirSync(dir, { recursive: true });
+		return dir;
+	}
+
+	/** Police TTF embarquée pour les textes DXF (null si absente). */
+	dejaVuFontPath(): string | null {
+		const p = join(this.getPluginDir(), "tools", "fonts", "DejaVuSans.ttf");
+		return existsSync(p) ? p : null;
+	}
+
+	async clearCache(): Promise<void> {
+		const dir = this.getCacheDir();
+		for (const entry of readdirSync(dir)) {
+			rmSync(join(dir, entry), { force: true, recursive: true });
+		}
+	}
+}

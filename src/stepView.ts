@@ -1,0 +1,225 @@
+import { FileSystemAdapter, FileView, TFile, WorkspaceLeaf } from "obsidian";
+import { readFileSync } from "fs";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import type VikicadViewerPlugin from "./main";
+import { ConversionError, convertStepToObj } from "./cliBridge";
+import { detectRenderProfile } from "./renderMode";
+
+export const VIEW_TYPE_STEP = "vikicad-step-view";
+
+export class StepView extends FileView {
+	private plugin: VikicadViewerPlugin;
+	private renderer: THREE.WebGLRenderer | null = null;
+	private scene: THREE.Scene | null = null;
+	private camera: THREE.PerspectiveCamera | null = null;
+	private controls: OrbitControls | null = null;
+	private resizeObserver: ResizeObserver | null = null;
+	private rafHandle: number | null = null;
+	private renderToken = 0;
+
+	constructor(leaf: WorkspaceLeaf, plugin: VikicadViewerPlugin) {
+		super(leaf);
+		this.plugin = plugin;
+	}
+
+	getViewType(): string {
+		return VIEW_TYPE_STEP;
+	}
+
+	getIcon(): string {
+		return "box";
+	}
+
+	async onLoadFile(file: TFile): Promise<void> {
+		this.registerEvent(
+			this.app.vault.on("modify", (f) => {
+				if (f.path === this.file?.path) void this.render(false);
+			})
+		);
+		await this.render(false);
+	}
+
+	async onUnloadFile(file: TFile): Promise<void> {
+		this.teardownScene();
+	}
+
+	async onClose(): Promise<void> {
+		this.teardownScene();
+	}
+
+	private teardownScene(): void {
+		this.renderToken++; // périme toute conversion/chargement en vol
+		if (this.rafHandle !== null) {
+			cancelAnimationFrame(this.rafHandle);
+			this.rafHandle = null;
+		}
+		this.resizeObserver?.disconnect();
+		this.resizeObserver = null;
+		this.controls?.dispose();
+		this.controls = null;
+		if (this.renderer) {
+			this.renderer.dispose();
+			this.renderer.forceContextLoss();
+		}
+		this.renderer = null;
+		this.scene = null;
+		this.camera = null;
+	}
+
+	private showStatus(message: string, isError: boolean, detail?: string): void {
+		const container = this.contentEl;
+		container.empty();
+		container.addClass("vikicad-view-container");
+		const status = container.createDiv({ cls: `vikicad-status${isError ? " vikicad-status-error" : ""}` });
+		status.createDiv({ text: message });
+		if (detail) status.createEl("pre", { text: detail });
+	}
+
+	private async render(force: boolean): Promise<void> {
+		this.teardownScene();
+		const token = this.renderToken;
+		const file = this.file;
+		if (!file) return;
+
+		const adapter = this.app.vault.adapter;
+		if (!(adapter instanceof FileSystemAdapter)) {
+			this.showStatus("Cette vue nécessite Obsidian sur ordinateur (accès au système de fichiers).", true);
+			return;
+		}
+		const sourceAbsPath = adapter.getFullPath(file.path);
+		const cacheDir = this.plugin.getCacheDir();
+
+		this.showStatus("Conversion STEP → OBJ via vikiCAD…", false);
+
+		let objPath: string;
+		try {
+			const result = await convertStepToObj(this.plugin.toolPaths(), sourceAbsPath, cacheDir, { force });
+			objPath = result.outputPath;
+		} catch (e) {
+			if (token !== this.renderToken) return;
+			const err = e as ConversionError;
+			this.showStatus(
+				"Échec de la conversion STEP → OBJ.",
+				true,
+				`${err.message}\n\n${err.log ?? ""}\n\nVérifie le chemin de vikicad-cli dans les réglages du plugin (VikiCAD Viewer).`
+			);
+			return;
+		}
+		if (token !== this.renderToken) return;
+
+		let objText: string;
+		try {
+			objText = readFileSync(objPath, "utf-8");
+		} catch (e) {
+			this.showStatus("Échec de lecture du fichier OBJ converti.", true, String(e));
+			return;
+		}
+
+		const container = this.contentEl;
+		container.empty();
+		container.addClass("vikicad-view-container");
+
+		const toolbar = container.createDiv({ cls: "vikicad-toolbar" });
+		const refreshBtn = toolbar.createEl("button", { text: "⟳ Reconvertir" });
+		refreshBtn.onclick = () => void this.render(true);
+
+		const scene = new THREE.Scene();
+		scene.background = new THREE.Color(0x2b2b2e);
+
+		const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 1);
+		const profile = detectRenderProfile();
+		let renderer: THREE.WebGLRenderer;
+		try {
+			renderer = new THREE.WebGLRenderer({
+				antialias: profile.antialias,
+				failIfMajorPerformanceCaveat: false,
+			});
+		} catch (e) {
+			this.showStatus(
+				"WebGL indisponible dans cette fenêtre Obsidian.",
+				true,
+				`${String(e)}\n\nSi Obsidian est lancé avec --disable-gpu (contournement graphique connu sur cette machine), ` +
+					"WebGL peut être bloqué. Essaie de relancer Obsidian sans ce drapeau, ou vérifie chrome://gpu équivalent."
+			);
+			return;
+		}
+		if (!renderer.getContext()) {
+			this.showStatus(
+				"WebGL indisponible dans cette fenêtre Obsidian.",
+				true,
+				"Le contexte WebGL n'a pas pu être créé (souvent lié à --disable-gpu). Relance Obsidian sans ce drapeau pour la vue 3D."
+			);
+			return;
+		}
+		renderer.setPixelRatio(profile.pixelRatio);
+		container.appendChild(renderer.domElement);
+
+		scene.add(new THREE.AmbientLight(0xffffff, 0.65));
+		const key = new THREE.DirectionalLight(0xffffff, 1.0);
+		key.position.set(1, 2, 3);
+		scene.add(key);
+		const fill = new THREE.DirectionalLight(0xffffff, 0.35);
+		fill.position.set(-2, -1, -1.5);
+		scene.add(fill);
+
+		let object: THREE.Group;
+		try {
+			object = new OBJLoader().parse(objText);
+		} catch (e) {
+			this.showStatus("Échec du chargement du maillage OBJ.", true, String(e));
+			return;
+		}
+
+		const material = new THREE.MeshStandardMaterial({ color: 0x8ea0b8, metalness: 0.15, roughness: 0.65 });
+		object.traverse((child) => {
+			if (child instanceof THREE.Mesh) {
+				child.material = material;
+				const geom = child.geometry;
+				if (!geom.attributes.normal) geom.computeVertexNormals();
+				const edges = new THREE.EdgesGeometry(geom, 25);
+				const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0x1b1b1d }));
+				child.add(line);
+			}
+		});
+		scene.add(object);
+
+		const box = new THREE.Box3().setFromObject(object);
+		const sphere = box.getBoundingSphere(new THREE.Sphere());
+		const radius = Number.isFinite(sphere.radius) && sphere.radius > 0 ? sphere.radius : 1;
+		camera.near = radius / 100;
+		camera.far = radius * 100;
+		camera.position.copy(sphere.center).add(new THREE.Vector3(1, 0.85, 1).normalize().multiplyScalar(radius * 2.4));
+		camera.updateProjectionMatrix();
+
+		const controls = new OrbitControls(camera, renderer.domElement);
+		controls.target.copy(sphere.center);
+		controls.enableDamping = true;
+		controls.dampingFactor = 0.08;
+		controls.update();
+
+		this.renderer = renderer;
+		this.scene = scene;
+		this.camera = camera;
+		this.controls = controls;
+
+		const resize = () => {
+			const w = Math.max(1, container.clientWidth);
+			const h = Math.max(1, container.clientHeight);
+			renderer.setSize(w, h);
+			camera.aspect = w / h;
+			camera.updateProjectionMatrix();
+		};
+		this.resizeObserver = new ResizeObserver(resize);
+		this.resizeObserver.observe(container);
+		resize();
+
+		const loop = () => {
+			controls.update();
+			renderer.render(scene, camera);
+			this.rafHandle = requestAnimationFrame(loop);
+		};
+		loop();
+	}
+}
