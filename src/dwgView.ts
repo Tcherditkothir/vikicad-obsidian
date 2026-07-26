@@ -3,8 +3,9 @@ import { readFileSync } from "fs";
 import * as THREE from "three";
 import { DxfViewer } from "dxf-viewer";
 import type VikicadViewerPlugin from "./main";
-import { ConversionError, convertDwgToDxf } from "./cliBridge";
+import { ConversionError, convertDwgToDxf, convertVkdToDxf } from "./cliBridge";
 import { prepareDxfText } from "./dxfText";
+import { stripHatchBoundaryRefs } from "./hatchBoundary";
 import { collectViewableNeighbors, renderNeighborList } from "./neighbors";
 import { needsReorigin, withOriginHint } from "./dxfOrigin";
 import { detectRenderProfile, SOFTWARE_HINT } from "./renderMode";
@@ -44,7 +45,8 @@ function currentViewWidth(viewer: DxfViewer): number {
 /**
  * DWG/DXF lus NATIVEMENT : dxf-viewer (WebGL, traits fins constants à tout zoom,
  * batching pour gros fichiers). Un .dxf se charge tel quel ; un .dwg passe une
- * seule fois par dwg2dxf (LibreDWG, ~1 s, mis en cache).
+ * seule fois par dwg2dxf (LibreDWG, ~1 s, mis en cache) ; un .vkd sans solide
+ * arrive ici par l'aiguillage VkdView et passe par `vikicad-cli export` (DXF).
  */
 export class DwgView extends FileView {
 	private plugin: VikicadViewerPlugin;
@@ -119,10 +121,30 @@ export class DwgView extends FileView {
 			return;
 		}
 		const sourceAbsPath = adapter.getFullPath(file.path);
-		const isDwg = file.extension.toLowerCase() === "dwg";
+		const ext = file.extension.toLowerCase();
+		const isDwg = ext === "dwg";
+		const isVkd = ext === "vkd";
 
 		let dxfPath = sourceAbsPath;
-		if (isDwg) {
+		if (isVkd) {
+			this.showStatus("Conversion VKD → DXF via vikiCAD…", false);
+			try {
+				const result = await convertVkdToDxf(this.plugin.toolPaths(), sourceAbsPath, this.plugin.getCacheDir(), {
+					force,
+				});
+				dxfPath = result.outputPath;
+			} catch (e) {
+				if (token !== this.renderToken) return;
+				const err = e as ConversionError;
+				this.showStatus(
+					"Échec de la conversion VKD → DXF.",
+					true,
+					`${err.message}\n\n${err.log ?? ""}\n\nVérifie le chemin de vikicad-cli dans les réglages du plugin (VikiCAD Viewer).`
+				);
+				return;
+			}
+			if (token !== this.renderToken) return;
+		} else if (isDwg) {
 			this.showStatus("Conversion DWG → DXF (dwg2dxf, une seule fois)…", false);
 			try {
 				const result = await convertDwgToDxf(this.plugin.toolPaths(), sourceAbsPath, this.plugin.getCacheDir(), {
@@ -150,7 +172,9 @@ export class DwgView extends FileView {
 		let dxfText: string;
 		let fontData: ArrayBuffer | null = null;
 		try {
-			dxfText = prepareDxfText(readFileSync(dxfPath, "utf-8"));
+			// Recollage des continuations PUIS purge des références 97/330 des
+			// HATCH (l'ordre compte : la purge suppose l'alternance code/valeur).
+			dxfText = stripHatchBoundaryRefs(prepareDxfText(readFileSync(dxfPath, "utf-8")));
 			const fontPath = this.plugin.dejaVuFontPath();
 			if (fontPath) {
 				const buf = readFileSync(fontPath);
@@ -175,7 +199,7 @@ export class DwgView extends FileView {
 			(mode === "off"
 				? " Automatique désactivé dans les préférences du plugin."
 				: ` Se déclenche aussi tout seul après ${this.plugin.settings.autoRegenDelaySec} s d'immobilité.`);
-		if (isDwg) {
+		if (isDwg || isVkd) {
 			const refreshBtn = toolbar.createEl("button", { text: "⟳ Reconvertir" });
 			refreshBtn.onclick = () => void this.render(true);
 		}

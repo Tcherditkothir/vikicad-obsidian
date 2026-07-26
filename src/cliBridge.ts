@@ -140,6 +140,79 @@ export async function convertStepToObj(
 }
 
 /**
+ * Dessin natif vikiCAD (.vkd, SQLite) → DXF, pour lecture par dxf-viewer.
+ * Le préfixe de clé sépare ce cache de celui de l'export OBJ du même fichier.
+ */
+export async function convertVkdToDxf(
+	tools: ToolPaths,
+	sourcePath: string,
+	cacheDir: string,
+	opts: { force?: boolean } = {}
+): Promise<ConversionResult> {
+	mkdirSync(cacheDir, { recursive: true });
+	const key = cacheKey(`vkd2dxf:${sourcePath}`);
+
+	if (!opts.force) {
+		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "dxf");
+		if (cached) return { outputPath: cached, fromCache: true, log: "" };
+	}
+
+	const dxfPath = join(cacheDir, `${key}.dxf`);
+	const { stdout, stderr } = await execFileP(tools.vikicadCliPath, ["export", sourcePath, dxfPath]);
+	if (!existsSync(dxfPath)) throw new ConversionError("vikiCAD n'a pas produit de DXF", stdout + stderr);
+	writeMeta(cacheDir, key, [sourcePath]);
+	return { outputPath: dxfPath, fromCache: false, log: stderr };
+}
+
+/** Dessin natif vikiCAD (.vkd) → OBJ (+ .mtl voisin si couleurs), pour la vue 3D. */
+export async function convertVkdToObj(
+	tools: ToolPaths,
+	sourcePath: string,
+	cacheDir: string,
+	opts: { force?: boolean } = {}
+): Promise<ConversionResult> {
+	mkdirSync(cacheDir, { recursive: true });
+	const key = cacheKey(`vkd2obj:${sourcePath}`);
+
+	if (!opts.force) {
+		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "obj");
+		if (cached) return { outputPath: cached, fromCache: true, log: "" };
+	}
+
+	const objPath = join(cacheDir, `${key}.obj`);
+	const { stdout, stderr } = await execFileP(tools.vikicadCliPath, ["export", sourcePath, objPath]);
+	if (!existsSync(objPath)) throw new ConversionError("Export OBJ : aucun fichier de sortie produit", stdout + stderr);
+	writeMeta(cacheDir, key, [sourcePath]);
+	return { outputPath: objPath, fromCache: false, log: stderr };
+}
+
+/** Résumé d'un VKD pour l'aiguillage 2D/3D (pas de conversion, juste `query --describe`). */
+export async function queryVkdDescribe(
+	tools: ToolPaths,
+	sourcePath: string
+): Promise<{ entityCount: number; solidCount: number }> {
+	const { stdout, stderr } = await execFileP(tools.vikicadCliPath, ["query", sourcePath, "--describe"]);
+	let parsed: {
+		ok?: boolean;
+		result?: { describe?: { entityCount?: number; solids?: unknown[] } };
+		error?: { message?: string };
+	};
+	try {
+		parsed = JSON.parse(stdout);
+	} catch {
+		throw new ConversionError("réponse query illisible de vikicad-cli", `${stdout}\n${stderr}`.trim());
+	}
+	const describe = parsed.result?.describe;
+	if (!parsed.ok || !describe) {
+		throw new ConversionError(
+			parsed.error?.message ?? "réponse query invalide de vikicad-cli",
+			`${stdout}\n${stderr}`.trim()
+		);
+	}
+	return { entityCount: describe.entityCount ?? 0, solidCount: (describe.solids ?? []).length };
+}
+
+/**
  * DWG → DXF pour lecture native par dxf-viewer.
  *
  * Voie primaire : **dwg2dxf (GNU LibreDWG)**, une seule passe, la plus FIDÈLE.

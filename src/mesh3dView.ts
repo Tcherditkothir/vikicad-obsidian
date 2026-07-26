@@ -6,7 +6,7 @@ import { MTLLoader } from "three/examples/jsm/loaders/MTLLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import type VikicadViewerPlugin from "./main";
-import { ConversionError, convertStepToObj } from "./cliBridge";
+import { ConversionError, convertStepToObj, convertVkdToObj } from "./cliBridge";
 import { detectRenderProfile } from "./renderMode";
 
 export const VIEW_TYPE_MESH3D = "vikicad-mesh3d-view";
@@ -70,6 +70,8 @@ function loadObjWithMaterials(objPath: string): LoadedMesh {
  *   pas seulement là où vikiCAD est installé.
  * - **STEP** : converti en OBJ par `vikicad-cli`, avec son `.mtl` voisin quand
  *   le modèle a des couleurs (vikiCAD les lit désormais du STEP via XCAF).
+ * - **VKD** (dessin natif avec solides, routé ici par VkdView) : même chemin
+ *   OBJ+MTL, l'export étant direct puisque le fichier est déjà du vikiCAD.
  */
 export class Mesh3dView extends FileView {
 	private plugin: VikicadViewerPlugin;
@@ -164,10 +166,13 @@ export class Mesh3dView extends FileView {
 				return;
 			}
 		} else {
-			this.showStatus("Conversion STEP → OBJ via vikiCAD…", false);
+			const isVkd = file.extension.toLowerCase() === "vkd";
+			const label = isVkd ? "VKD" : "STEP";
+			this.showStatus(`Conversion ${label} → OBJ via vikiCAD…`, false);
 			let objPath: string;
 			try {
-				const result = await convertStepToObj(this.plugin.toolPaths(), sourceAbsPath, this.plugin.getCacheDir(), {
+				const convert = isVkd ? convertVkdToObj : convertStepToObj;
+				const result = await convert(this.plugin.toolPaths(), sourceAbsPath, this.plugin.getCacheDir(), {
 					force,
 				});
 				objPath = result.outputPath;
@@ -175,7 +180,7 @@ export class Mesh3dView extends FileView {
 				if (token !== this.renderToken) return;
 				const err = e as ConversionError;
 				this.showStatus(
-					"Échec de la conversion STEP → OBJ.",
+					`Échec de la conversion ${label} → OBJ.`,
 					true,
 					`${err.message}\n\n${err.log ?? ""}\n\nVérifie le chemin de vikicad-cli dans les réglages du plugin (VikiCAD Viewer).`
 				);

@@ -2,11 +2,13 @@ import { FileSystemAdapter, Notice, Plugin, WorkspaceLeaf } from "obsidian";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "fs";
 import { join } from "path";
 import { GERBER_EXTENSIONS, ToolPaths } from "./cliBridge";
+import { installHatchBoundaryFix } from "./hatchBoundary";
 import { DwgView, VIEW_TYPE_DWG } from "./dwgView";
 import { GerberView, VIEW_TYPE_GERBER } from "./gerberView";
 import { PcbdocView, VIEW_TYPE_PCBDOC } from "./pcbdocView";
 import { SchdocView, VIEW_TYPE_SCHDOC } from "./schdocView";
 import { Mesh3dView, VIEW_TYPE_MESH3D } from "./mesh3dView";
+import { VkdView, VIEW_TYPE_VKD } from "./vkdView";
 import { guessDefaultSettings, VikicadSettingTab, VikicadViewerSettings } from "./settings";
 
 export default class VikicadViewerPlugin extends Plugin {
@@ -15,16 +17,24 @@ export default class VikicadViewerPlugin extends Plugin {
 	async onload(): Promise<void> {
 		await this.loadSettings();
 
+		// Frontières de HATCH ré-enchaînées AVANT toute vue DWG/DXF (voir
+		// hatchBoundary.ts : les arêtes en vrac inondaient des triangles).
+		installHatchBoundaryFix();
+
 		this.registerView(VIEW_TYPE_MESH3D, (leaf: WorkspaceLeaf) => new Mesh3dView(leaf, this));
 		this.registerView(VIEW_TYPE_DWG, (leaf: WorkspaceLeaf) => new DwgView(leaf, this));
 		this.registerView(VIEW_TYPE_GERBER, (leaf: WorkspaceLeaf) => new GerberView(leaf, this));
 		this.registerView(VIEW_TYPE_SCHDOC, (leaf: WorkspaceLeaf) => new SchdocView(leaf, this));
 		this.registerView(VIEW_TYPE_PCBDOC, (leaf: WorkspaceLeaf) => new PcbdocView(leaf, this));
+		this.registerView(VIEW_TYPE_VKD, (leaf: WorkspaceLeaf) => new VkdView(leaf, this));
 
 		// .stl passe par la MÊME vue mais sans conversion : three.js le lit
 		// directement, donc il marche même là où vikiCAD n'est pas installé.
 		this.tryRegisterExtensions(["step", "stp", "stl"], VIEW_TYPE_MESH3D);
 		this.tryRegisterExtensions(["dwg", "dxf"], VIEW_TYPE_DWG);
+		// .vkd : aiguillage 2D/3D selon le contenu (voir VkdView) — et surtout,
+		// le fichier reste DANS Obsidian au lieu de s'ouvrir dans vikiCAD.
+		this.tryRegisterExtensions(["vkd"], VIEW_TYPE_VKD);
 		this.tryRegisterExtensions([...GERBER_EXTENSIONS], VIEW_TYPE_GERBER);
 		this.tryRegisterExtensions(["schdoc"], VIEW_TYPE_SCHDOC);
 		this.tryRegisterExtensions(["pcbdoc"], VIEW_TYPE_PCBDOC);

@@ -4,6 +4,7 @@ Ouvre les fichiers de CAO directement dans une note Obsidian, sans quitter le co
 
 | Extensions | Rendu | Outil |
 | --- | --- | --- |
+| `.vkd` | dessin natif vikiCAD : 2D ou 3D **selon le contenu** | `vikicad-cli` (aiguillage + export) |
 | `.stl` | 3D interactif, **sans aucune conversion** | three.js seul — pas besoin de vikiCAD |
 | `.step` `.stp` | 3D interactif, couleurs comprises | `vikicad-cli` → OBJ+MTL, puis three.js |
 | `.dwg` `.dxf` | 2D natif, traits fins à tout zoom | `dwg2dxf` puis `dxf-viewer` (WebGL) |
@@ -27,6 +28,12 @@ et `vikicad-cli` pour les STEP.
 
 ## Bon à savoir
 
+- **VKD s'affiche DANS Obsidian.** Le format natif de vikiCAD est du SQLite,
+  donc rien d'affichable tel quel : la vue interroge le fichier
+  (`vikicad-cli query --describe`, sans conversion) puis aiguille — au moins
+  un solide → vue 3D (export OBJ+MTL), sinon vue 2D (export DXF, mêmes
+  traits fins que les DWG). Avant ça, cliquer un `.vkd` sortait d'Obsidian
+  pour lancer vikiCAD.
 - **STL ne dépend de rien.** three.js lit le fichier directement, donc les `.stl`
   s'affichent sur n'importe quelle machine, contrairement aux `.step` qui ont
   besoin de `vikicad-cli` (Linux seulement pour l'instant). Les deux dialectes
@@ -40,6 +47,12 @@ et `vikicad-cli` pour les STEP.
 - **Bouton ⟳ Regen** : recalcule la finesse des courbes pour le zoom courant et
   recentre la précision, comme la commande `REGEN` d'AutoCAD. Il se déclenche
   aussi tout seul ; le comportement est réglable dans les préférences.
+- **Hachures fidèles.** dxf-viewer 1.0.48 a deux défauts sur les frontières de
+  HATCH (arêtes en vrac concaténées telles quelles, et boucles perdues après
+  les références d'associativité 97/330) qui inondaient des plans entiers de
+  faux triangles hachurés. Le plugin les corrige lui-même (`src/hatchBoundary.ts`) :
+  purge des références au chargement et ré-enchaînement eulérien des arêtes,
+  seulement quand la boucle est réellement brouillée.
 - Les conversions sont mises en cache dans `cache/` (invalidé sur la date et la
   taille du fichier source).
 - Un DWG endommagé est signalé comme tel, avec la liste des équivalents
