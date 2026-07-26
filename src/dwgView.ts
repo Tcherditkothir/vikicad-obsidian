@@ -126,7 +126,7 @@ export class DwgView extends FileView {
 		const ext = file.extension.toLowerCase();
 		const isDwg = ext === "dwg";
 		const isVkd = ext === "vkd";
-		const isEagle = ext === "brd" || ext === "sch";
+		const isEagle = ext === "brd" || ext === "sch" || ext === "lbr";
 
 		let dxfPath = sourceAbsPath;
 		if (isEagle) {

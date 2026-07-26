@@ -310,25 +310,45 @@ export async function convertDwgToDxf(
 }
 
 
-/** Extensions Gerber/perçage prises en charge (sans .txt, trop générique pour être capturé). */
+/** Extensions Gerber/perçage prises en charge (sans .txt, trop générique pour
+    être capturé). gm13/gm15/gm16 = calques mécaniques Altium, gpt/gpb = plans
+    d'alimentation — le vault en est plein (Aki3, AGC) et sans eux les kits
+    s'affichaient amputés. */
 export const GERBER_EXTENSIONS = [
 	"gtl", "gbl", "gts", "gbs", "gto", "gbo", "gtp", "gbp",
-	"gko", "gm1", "gbr", "drl",
+	"gko", "gm1", "gm13", "gm15", "gm16", "gbr", "drl",
 ];
+
+/** Forets Excellon sous extension trop générique pour une capture aveugle :
+    .txt (rapports, notes) et .tap (G-code CNC ailleurs). Cliquables via
+    l'enregistrement séparé, mais inclus dans un KIT seulement si le CONTENU
+    ressemble à de l'Excellon. */
+export const DRILL_SNIFF_EXTENSIONS = ["txt", "tap"];
+
+/** Noms courts P-CAD/Protel (kits Aki3/AGC) : cuivre TOP/BOT, masque SMT/SMB,
+    sérigraphie SST/SSB, pâte SPT/SPB. Assez génériques pour exiger un sniff
+    Gerber avant d'entrer dans un kit. */
+export const PROTEL_GERBER_EXTENSIONS = ["top", "bot", "smt", "smb", "sst", "ssb", "spt", "spb"];
 
 /* Ordre d'empilement d'un kit, du DESSUS au DESSOUS : comme dans sa GUI, gerbv
    dessine le PREMIER fichier de la ligne de commande par-dessus les autres
-   (vérifié visuellement : l'ordre inverse noie le cuivre top sous le plan bottom). */
-const KIT_STACK_ORDER = ["drl", "txt", "gko", "gm1", "gtp", "gts", "gto", "gtl", "gbl", "gbo", "gbs", "gbp"];
+   (vérifié visuellement : l'ordre inverse noie le cuivre top sous le plan bottom).
+   Les plans (gpt/gpb) vont tout au fond : ce sont de grandes nappes pleines. */
+const KIT_STACK_ORDER = ["drl", "txt", "tap", "gko", "gm1", "gm13", "gm15", "gm16",
+	"gtp", "spt", "gts", "smt", "gto", "sst", "gtl", "top",
+	"gbl", "bot", "gbo", "ssb", "gbs", "smb", "gbp", "spb", "gpt", "gpb"];
 
-/* Palette pour fond blanc, alpha pour voir les couches au travers. */
+/* Palette pour fond blanc, alpha pour voir les couches au travers.
+   Les noms courts Protel héritent des couleurs de leurs jumeaux Altium. */
 const KIT_COLORS: Record<string, string> = {
-	gtl: "#cc2200aa", gbl: "#0033ccaa",
-	gts: "#88008855", gbs: "#00888855",
-	gto: "#111111ff", gbo: "#555555ff",
-	gtp: "#99775577", gbp: "#77995577",
+	gtl: "#cc2200aa", gbl: "#0033ccaa", top: "#cc2200aa", bot: "#0033ccaa",
+	gts: "#88008855", gbs: "#00888855", smt: "#88008855", smb: "#00888855",
+	gto: "#111111ff", gbo: "#555555ff", sst: "#111111ff", ssb: "#555555ff",
+	gtp: "#99775577", gbp: "#77995577", spt: "#99775577", spb: "#77995577",
 	gko: "#009900ff", gm1: "#009900ff",
-	drl: "#222222ff", txt: "#222222ff",
+	gm13: "#009900ff", gm15: "#009900ff", gm16: "#009900ff",
+	gpt: "#cc220055", gpb: "#0033cc55",
+	drl: "#222222ff", txt: "#222222ff", tap: "#222222ff",
 };
 const MONO_COLOR = "#1a5fb4";
 
@@ -347,6 +367,16 @@ function looksLikeExcellon(path: string): boolean {
 	}
 }
 
+/** Un .top/.bot/… voisin est retenu comme Gerber seulement si le contenu suit. */
+function looksLikeGerber(path: string): boolean {
+	try {
+		const head = readFileSync(path, { encoding: "latin1", flag: "r" }).slice(0, 800);
+		return /%(FS|MO|ADD|AM)|^G04/m.test(head);
+	} catch {
+		return false;
+	}
+}
+
 /** Les calques frères d'un fichier Gerber (même dossier), ordonnés pour l'empilement. */
 export function findKitSiblings(sourcePath: string, listDir: (dir: string) => string[]): string[] {
 	const dir = dirname(sourcePath);
@@ -356,7 +386,8 @@ export function findKitSiblings(sourcePath: string, listDir: (dir: string) => st
 		const full = join(dir, name);
 		const ext = extOf(name);
 		if (GERBER_EXTENSIONS.includes(ext)) picked.push(full);
-		else if (ext === "txt" && looksLikeExcellon(full)) picked.push(full);
+		else if (DRILL_SNIFF_EXTENSIONS.includes(ext) && looksLikeExcellon(full)) picked.push(full);
+		else if (PROTEL_GERBER_EXTENSIONS.includes(ext) && looksLikeGerber(full)) picked.push(full);
 	}
 	picked.sort((a, b) => {
 		const ia = KIT_STACK_ORDER.indexOf(extOf(a));

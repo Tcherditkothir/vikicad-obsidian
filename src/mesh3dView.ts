@@ -166,8 +166,11 @@ export class Mesh3dView extends FileView {
 				return;
 			}
 		} else {
-			const isVkd = file.extension.toLowerCase() === "vkd";
-			const label = isVkd ? "VKD" : "STEP";
+			const ext = file.extension.toLowerCase();
+			const isVkd = ext === "vkd";
+			// convertStepToObj est en fait générique (import vikiCAD puis
+			// export OBJ) : les IGES passent par le même chemin.
+			const label = isVkd ? "VKD" : ext === "igs" || ext === "iges" ? "IGES" : "STEP";
 			this.showStatus(`Conversion ${label} → OBJ via vikiCAD…`, false);
 			let objPath: string;
 			try {

@@ -1,7 +1,7 @@
 import { FileSystemAdapter, Notice, Plugin, WorkspaceLeaf } from "obsidian";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "fs";
 import { join } from "path";
-import { GERBER_EXTENSIONS, ToolPaths } from "./cliBridge";
+import { GERBER_EXTENSIONS, PROTEL_GERBER_EXTENSIONS, ToolPaths } from "./cliBridge";
 import { installHatchBoundaryFix } from "./hatchBoundary";
 import { DwgView, VIEW_TYPE_DWG } from "./dwgView";
 import { GerberView, VIEW_TYPE_GERBER } from "./gerberView";
@@ -30,17 +30,24 @@ export default class VikicadViewerPlugin extends Plugin {
 
 		// .stl passe par la MÊME vue mais sans conversion : three.js le lit
 		// directement, donc il marche même là où vikiCAD n'est pas installé.
-		this.tryRegisterExtensions(["step", "stp", "stl"], VIEW_TYPE_MESH3D);
+		this.tryRegisterExtensions(["step", "stp", "stl", "igs", "iges"], VIEW_TYPE_MESH3D);
 		this.tryRegisterExtensions(["dwg", "dxf"], VIEW_TYPE_DWG);
 		// EAGLE 6+ XML : planches et schémas des vieux projets, convertis en
 		// DXF par vikiCAD (aplatis par calque, feuilles côte à côte) puis lus
 		// par la même vue dxf-viewer. Les EAGLE ≤5 binaires sont refusés avec
 		// le remède en clair.
-		this.tryRegisterExtensions(["brd", "sch"], VIEW_TYPE_DWG);
+		this.tryRegisterExtensions(["brd", "sch", "lbr"], VIEW_TYPE_DWG);
 		// .vkd : aiguillage 2D/3D selon le contenu (voir VkdView) — et surtout,
 		// le fichier reste DANS Obsidian au lieu de s'ouvrir dans vikiCAD.
 		this.tryRegisterExtensions(["vkd"], VIEW_TYPE_VKD);
-		this.tryRegisterExtensions([...GERBER_EXTENSIONS], VIEW_TYPE_GERBER);
+		// .tap est cliquable (nos 11 .tap sont tous des forets Excellon) mais
+		// n'entre dans un KIT que si son contenu ressemble à de l'Excellon ;
+		// même prudence pour les noms courts Protel (.top/.bot/…), sniffés
+		// Gerber avant d'entrer dans un kit.
+		this.tryRegisterExtensions(
+			[...GERBER_EXTENSIONS, ...PROTEL_GERBER_EXTENSIONS, "tap"],
+			VIEW_TYPE_GERBER
+		);
 		this.tryRegisterExtensions(["schdoc"], VIEW_TYPE_SCHDOC);
 		this.tryRegisterExtensions(["pcbdoc"], VIEW_TYPE_PCBDOC);
 

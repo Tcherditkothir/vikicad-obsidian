@@ -8,8 +8,9 @@ Ouvre les fichiers de CAO directement dans une note Obsidian, sans quitter le co
 | `.stl` | 3D interactif, **sans aucune conversion** | three.js seul — pas besoin de vikiCAD |
 | `.step` `.stp` | 3D interactif, couleurs comprises | `vikicad-cli` → OBJ+MTL, puis three.js |
 | `.dwg` `.dxf` | 2D natif, traits fins à tout zoom | `dwg2dxf` puis `dxf-viewer` (WebGL) |
-| `.brd` `.sch` | planche/schéma **EAGLE 6+** (XML), feuilles côte à côte | `vikicad-cli` → DXF, puis `dxf-viewer` |
-| Gerber, Excellon | 2D, calque seul ou kit complet | `gerbv` |
+| `.brd` `.sch` `.lbr` | planche/schéma **EAGLE 6+** (XML), feuilles côte à côte, bibliothèques en planche-contact | `vikicad-cli` → DXF, puis `dxf-viewer` |
+| `.igs` `.iges` | modèles 3D fournisseurs (surfaces) | `vikicad-cli` → OBJ, puis three.js |
+| Gerber, Excellon | 2D, calque seul ou kit complet — noms courts P-CAD/Protel (`.top/.bot/.smt…`), plans `.gpt/.gpb`, mécaniques `.gm13/15/16` et forets `.tap` compris | `gerbv` |
 | `.schdoc` | schéma Altium | `python-altium` (inclus dans `tools/`) |
 | `.pcbdoc` | renvoi vers les exports voisins affichables | — |
 
@@ -38,9 +39,10 @@ et `vikicad-cli` pour les STEP.
 - **Les vieux projets EAGLE se relisent.** Un `.brd`/`.sch` d'EAGLE 6+
   (XML) passe par l'import vikiCAD — planche aplatie par calque aux couleurs
   EAGLE, schéma avec broches/nets/étiquettes, feuilles multiples côte à
-  côte — puis par le même `dxf-viewer` que les DWG. Les EAGLE 5 et moins
-  (binaires) et les `.sch` d'autres outils sont refusés avec le remède en
-  clair ; les `.lbr` (bibliothèques) ne sont pas pris en charge.
+  côte — puis par le même `dxf-viewer` que les DWG. Un `.lbr` s'affiche en
+  planche-contact (grille de packages et symboles, noms dessous). Les
+  EAGLE 5 et moins (binaires) et les `.sch` d'autres outils sont refusés
+  avec le remède en clair.
 - **STL ne dépend de rien.** three.js lit le fichier directement, donc les `.stl`
   s'affichent sur n'importe quelle machine, contrairement aux `.step` qui ont
   besoin de `vikicad-cli` (Linux seulement pour l'instant). Les deux dialectes
