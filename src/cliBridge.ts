@@ -213,6 +213,45 @@ export async function queryVkdDescribe(
 }
 
 /**
+ * EAGLE 6+ XML (.brd/.sch) → DXF via vikiCAD (import puis export DXF).
+ * L'import vikiCAD aplatit la planche/le schéma en entités 2D par calque
+ * (couleurs EAGLE, feuilles côte à côte) ; dxf-viewer fait le reste.
+ * En échec (EAGLE ≤5 binaire, .sch d'un autre outil), le message JSON de
+ * vikicad-cli est remonté tel quel — il nomme le remède.
+ */
+export async function convertEagleToDxf(
+	tools: ToolPaths,
+	sourcePath: string,
+	cacheDir: string,
+	opts: { force?: boolean } = {}
+): Promise<ConversionResult> {
+	mkdirSync(cacheDir, { recursive: true });
+	const key = cacheKey(`eagle2dxf:${sourcePath}`);
+
+	if (!opts.force) {
+		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "dxf");
+		if (cached) return { outputPath: cached, fromCache: true, log: "" };
+	}
+
+	const vkdPath = join(cacheDir, `${key}.vkd`);
+	const dxfPath = join(cacheDir, `${key}.dxf`);
+	let log = "";
+	try {
+		const importRes = await execFileP(tools.vikicadCliPath, ["import", sourcePath, "--save-as", vkdPath]);
+		log += importRes.stdout + importRes.stderr;
+		const exportRes = await execFileP(tools.vikicadCliPath, ["export", vkdPath, dxfPath]);
+		log += exportRes.stdout + exportRes.stderr;
+	} catch (e) {
+		const ce = e as ConversionError;
+		const jsonMsg = /"message":"([^"]+)"/.exec(ce.log ?? "");
+		throw new ConversionError(jsonMsg ? jsonMsg[1] : ce.message, `${log}\n${ce.log ?? ""}`.trim());
+	}
+	if (!existsSync(dxfPath)) throw new ConversionError("vikiCAD n'a pas produit de DXF depuis le fichier EAGLE", log);
+	writeMeta(cacheDir, key, [sourcePath]);
+	return { outputPath: dxfPath, fromCache: false, log };
+}
+
+/**
  * DWG → DXF pour lecture native par dxf-viewer.
  *
  * Voie primaire : **dwg2dxf (GNU LibreDWG)**, une seule passe, la plus FIDÈLE.

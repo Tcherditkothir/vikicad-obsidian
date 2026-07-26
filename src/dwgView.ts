@@ -3,7 +3,7 @@ import { readFileSync } from "fs";
 import * as THREE from "three";
 import { DxfViewer } from "dxf-viewer";
 import type VikicadViewerPlugin from "./main";
-import { ConversionError, convertDwgToDxf, convertVkdToDxf } from "./cliBridge";
+import { ConversionError, convertDwgToDxf, convertEagleToDxf, convertVkdToDxf } from "./cliBridge";
 import { prepareDxfText } from "./dxfText";
 import { stripHatchBoundaryRefs } from "./hatchBoundary";
 import { collectViewableNeighbors, renderNeighborList } from "./neighbors";
@@ -46,7 +46,9 @@ function currentViewWidth(viewer: DxfViewer): number {
  * DWG/DXF lus NATIVEMENT : dxf-viewer (WebGL, traits fins constants à tout zoom,
  * batching pour gros fichiers). Un .dxf se charge tel quel ; un .dwg passe une
  * seule fois par dwg2dxf (LibreDWG, ~1 s, mis en cache) ; un .vkd sans solide
- * arrive ici par l'aiguillage VkdView et passe par `vikicad-cli export` (DXF).
+ * arrive ici par l'aiguillage VkdView et passe par `vikicad-cli export` (DXF) ;
+ * un .brd/.sch EAGLE 6+ passe par l'import vikiCAD (aplati par calque, feuilles
+ * côte à côte) puis le même export DXF.
  */
 export class DwgView extends FileView {
 	private plugin: VikicadViewerPlugin;
@@ -124,9 +126,32 @@ export class DwgView extends FileView {
 		const ext = file.extension.toLowerCase();
 		const isDwg = ext === "dwg";
 		const isVkd = ext === "vkd";
+		const isEagle = ext === "brd" || ext === "sch";
 
 		let dxfPath = sourceAbsPath;
-		if (isVkd) {
+		if (isEagle) {
+			this.showStatus("Conversion EAGLE → DXF via vikiCAD…", false);
+			try {
+				const result = await convertEagleToDxf(this.plugin.toolPaths(), sourceAbsPath, this.plugin.getCacheDir(), {
+					force,
+				});
+				dxfPath = result.outputPath;
+			} catch (e) {
+				if (token !== this.renderToken) return;
+				const err = e as ConversionError;
+				this.showStatus(
+					"Échec de la conversion EAGLE → DXF.",
+					true,
+					`${err.message}\n\n${err.log ?? ""}\n\n` +
+						"Seuls les fichiers EAGLE 6+ (XML) sont lisibles. Un .brd/.sch d'EAGLE 5 ou " +
+						"moins (binaire), ou un .sch écrit par un autre outil, doit d'abord être " +
+						"resauvegardé en XML par EAGLE. Vérifie aussi le chemin de vikicad-cli dans " +
+						"les réglages du plugin (VikiCAD Viewer)."
+				);
+				return;
+			}
+			if (token !== this.renderToken) return;
+		} else if (isVkd) {
 			this.showStatus("Conversion VKD → DXF via vikiCAD…", false);
 			try {
 				const result = await convertVkdToDxf(this.plugin.toolPaths(), sourceAbsPath, this.plugin.getCacheDir(), {
@@ -199,7 +224,7 @@ export class DwgView extends FileView {
 			(mode === "off"
 				? " Automatique désactivé dans les préférences du plugin."
 				: ` Se déclenche aussi tout seul après ${this.plugin.settings.autoRegenDelaySec} s d'immobilité.`);
-		if (isDwg || isVkd) {
+		if (isDwg || isVkd || isEagle) {
 			const refreshBtn = toolbar.createEl("button", { text: "⟳ Reconvertir" });
 			refreshBtn.onclick = () => void this.render(true);
 		}

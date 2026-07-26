@@ -32,6 +32,11 @@ export default class VikicadViewerPlugin extends Plugin {
 		// directement, donc il marche même là où vikiCAD n'est pas installé.
 		this.tryRegisterExtensions(["step", "stp", "stl"], VIEW_TYPE_MESH3D);
 		this.tryRegisterExtensions(["dwg", "dxf"], VIEW_TYPE_DWG);
+		// EAGLE 6+ XML : planches et schémas des vieux projets, convertis en
+		// DXF par vikiCAD (aplatis par calque, feuilles côte à côte) puis lus
+		// par la même vue dxf-viewer. Les EAGLE ≤5 binaires sont refusés avec
+		// le remède en clair.
+		this.tryRegisterExtensions(["brd", "sch"], VIEW_TYPE_DWG);
 		// .vkd : aiguillage 2D/3D selon le contenu (voir VkdView) — et surtout,
 		// le fichier reste DANS Obsidian au lieu de s'ouvrir dans vikiCAD.
 		this.tryRegisterExtensions(["vkd"], VIEW_TYPE_VKD);
