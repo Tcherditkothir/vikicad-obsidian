@@ -10,3 +10,13 @@
 
 1. `vector/base.py` et `vector/svg.py` : `from collections import Iterable`
    → `from collections.abc import Iterable` (retiré de `collections` en Python 3.10).
+
+## Fichiers à NOUS (pas dans l'amont, à préserver si on met à jour la copie)
+
+- `schlibgrid.py` : planche-contact SVG d'une bibliothèque `.SchLib`
+  (`python3 schlibgrid.py fichier.SchLib`). Réutilise le parseur et les
+  handlers de dessin d'altium.py ; décode en plus les broches BINAIRES des
+  SchLib (layout documenté en tête du fichier, validé sur les 5778 broches
+  du stock). Une cellule par composant ET par partie (« (2/4) »), nom en
+  gras + description en italique sous chaque cellule, taille des titres à
+  l'échelle des cellules.

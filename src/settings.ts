@@ -20,6 +20,8 @@ export interface VikicadViewerSettings {
 	gerbvPath: string;
 	python3Path: string;
 	altiumPyPath: string;
+	sofficePath: string;
+	pdftocairoPath: string;
 	autoRegenMode: AutoRegenMode;
 	/** Temps d'immobilité avant de lancer un REGEN automatique. */
 	autoRegenDelaySec: number;
@@ -39,6 +41,8 @@ export function guessDefaultSettings(vaultBasePath: string, pluginDir: string): 
 		gerbvPath: "/usr/bin/gerbv",
 		python3Path: "/usr/bin/python3",
 		altiumPyPath: join(pluginDir, "tools", "python-altium", "altium.py"),
+		sofficePath: "/usr/bin/soffice",
+		pdftocairoPath: "/usr/bin/pdftocairo",
 		autoRegenMode: "ifFast",
 		autoRegenDelaySec: 1.2,
 	};
@@ -60,7 +64,14 @@ function checkBinary(path: string, versionArgs: string[]): Promise<{ ok: boolean
 }
 
 /** Seuls les réglages qui sont des chemins d'exécutables (les autres ne se testent pas). */
-type ToolPathKey = "vikicadCliPath" | "dwg2dxfPath" | "gerbvPath" | "python3Path" | "altiumPyPath";
+type ToolPathKey =
+	| "vikicadCliPath"
+	| "dwg2dxfPath"
+	| "gerbvPath"
+	| "python3Path"
+	| "altiumPyPath"
+	| "sofficePath"
+	| "pdftocairoPath";
 
 interface ToolRow {
 	key: ToolPathKey;
@@ -99,6 +110,18 @@ const TOOL_ROWS: ToolRow[] = [
 		name: "altium.py",
 		desc: "Script python-altium (vendorisé dans tools/) — schémas .SchDoc.",
 		versionArgs: [],
+	},
+	{
+		key: "sofficePath",
+		name: "soffice",
+		desc: "LibreOffice headless — convertit les dessins Visio .vsd (et .emf/.wmf) en PDF.",
+		versionArgs: ["--version"],
+	},
+	{
+		key: "pdftocairoPath",
+		name: "pdftocairo",
+		desc: "poppler-utils — découpe le PDF de LibreOffice en pages SVG (pdfinfo doit être son voisin).",
+		versionArgs: ["-v"],
 	},
 ];
 

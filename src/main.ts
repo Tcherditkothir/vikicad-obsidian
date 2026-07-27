@@ -7,8 +7,10 @@ import { DwgView, VIEW_TYPE_DWG } from "./dwgView";
 import { GerberView, VIEW_TYPE_GERBER } from "./gerberView";
 import { PcbdocView, VIEW_TYPE_PCBDOC } from "./pcbdocView";
 import { SchdocView, VIEW_TYPE_SCHDOC } from "./schdocView";
+import { SchlibView, VIEW_TYPE_SCHLIB } from "./schlibView";
 import { Mesh3dView, VIEW_TYPE_MESH3D } from "./mesh3dView";
 import { VkdView, VIEW_TYPE_VKD } from "./vkdView";
+import { VsdView, VIEW_TYPE_VSD } from "./vsdView";
 import { guessDefaultSettings, VikicadSettingTab, VikicadViewerSettings } from "./settings";
 
 export default class VikicadViewerPlugin extends Plugin {
@@ -25,8 +27,10 @@ export default class VikicadViewerPlugin extends Plugin {
 		this.registerView(VIEW_TYPE_DWG, (leaf: WorkspaceLeaf) => new DwgView(leaf, this));
 		this.registerView(VIEW_TYPE_GERBER, (leaf: WorkspaceLeaf) => new GerberView(leaf, this));
 		this.registerView(VIEW_TYPE_SCHDOC, (leaf: WorkspaceLeaf) => new SchdocView(leaf, this));
+		this.registerView(VIEW_TYPE_SCHLIB, (leaf: WorkspaceLeaf) => new SchlibView(leaf, this));
 		this.registerView(VIEW_TYPE_PCBDOC, (leaf: WorkspaceLeaf) => new PcbdocView(leaf, this));
 		this.registerView(VIEW_TYPE_VKD, (leaf: WorkspaceLeaf) => new VkdView(leaf, this));
+		this.registerView(VIEW_TYPE_VSD, (leaf: WorkspaceLeaf) => new VsdView(leaf, this));
 
 		// .stl passe par la MÊME vue mais sans conversion : three.js le lit
 		// directement, donc il marche même là où vikiCAD n'est pas installé.
@@ -49,7 +53,13 @@ export default class VikicadViewerPlugin extends Plugin {
 			VIEW_TYPE_GERBER
 		);
 		this.tryRegisterExtensions(["schdoc"], VIEW_TYPE_SCHDOC);
+		// .schlib : planche-contact des symboles (une cellule par composant
+		// et par partie), via notre schlibgrid.py à côté du python-altium.
+		this.tryRegisterExtensions(["schlib"], VIEW_TYPE_SCHLIB);
 		this.tryRegisterExtensions(["pcbdoc"], VIEW_TYPE_PCBDOC);
+		// Visio et métafichiers Windows : LibreOffice Draw → PDF → pages SVG.
+		// Une page par vue, boutons ◀ ▶ pour les .vsd multi-pages.
+		this.tryRegisterExtensions(["vsd", "vsdx", "emf", "wmf"], VIEW_TYPE_VSD);
 
 		this.addSettingTab(new VikicadSettingTab(this.app, this));
 	}

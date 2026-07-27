@@ -12,7 +12,10 @@ Ouvre les fichiers de CAO directement dans une note Obsidian, sans quitter le co
 | `.igs` `.iges` | modèles 3D fournisseurs (surfaces) | `vikicad-cli` → OBJ, puis three.js |
 | Gerber, Excellon | 2D, calque seul ou kit complet — noms courts P-CAD/Protel (`.top/.bot/.smt…`), plans `.gpt/.gpb`, mécaniques `.gm13/15/16` et forets `.tap` compris | `gerbv` |
 | `.schdoc` | schéma Altium | `python-altium` (inclus dans `tools/`) |
+| `.schlib` | bibliothèque Altium en **planche-contact** (une cellule par composant et par partie, nom + description dessous) | `schlibgrid.py` (à nous, dans `tools/python-altium/`) |
 | `.pcbdoc` | renvoi vers les exports voisins affichables | — |
+| `.vsd` `.vsdx` | dessin Visio, page par page (boutons ◀ ▶) | LibreOffice Draw → PDF, puis `pdftocairo` → SVG |
+| `.emf` `.wmf` | métafichier Windows (exports Altium, vieux schémas) | même chaîne LibreOffice |
 
 Bureau seulement (accès au système de fichiers), et tout tourne hors ligne.
 
@@ -26,7 +29,8 @@ Bureau seulement (accès au système de fichiers), et tout tourne hors ligne.
 - [ ] Vérifier les chemins d'outils dans les préférences du plugin (chaque ligne a un bouton de test)
 
 Dépendances système : `libredwg-tools` (`dwg2dxf`), `gerbv`, `python3-olefile`,
-et `vikicad-cli` pour les STEP.
+`libreoffice-draw` + `poppler-utils` (`pdftocairo`/`pdfinfo`) pour les
+Visio/métafichiers, et `vikicad-cli` pour les STEP.
 
 ## Bon à savoir
 
@@ -36,6 +40,20 @@ et `vikicad-cli` pour les STEP.
   un solide → vue 3D (export OBJ+MTL), sinon vue 2D (export DXF, mêmes
   traits fins que les DWG). Avant ça, cliquer un `.vkd` sortait d'Obsidian
   pour lancer vikiCAD.
+- **Les bibliothèques Altium aussi.** Un `.SchLib` s'ouvre en planche-contact
+  des symboles : les graphiques sont les mêmes records que dans les SchDoc,
+  mais les broches y sont stockées en records binaires — décodés par notre
+  `schlibgrid.py` (layout documenté en tête du script, validé sur les
+  5778 broches du coffre). Les composants multi-parties donnent une cellule
+  par partie (« (2/4) »). Les `.PcbLib` restent hors de portée (binaires,
+  aucun lecteur libre).
+- **Les Visio d'école et de jobs se relisent.** Un `.vsd` passe par
+  LibreOffice headless (filtre libvisio) vers un PDF de travail, découpé en
+  une page SVG par page ; la vue affiche la page courante avec ◀ ▶ et le
+  changement de page est instantané (cache). LibreOffice n'accepte qu'une
+  instance à la fois : les conversions sont mises en file, la première
+  ouverture d'un lot peut donc patienter quelques secondes. Même route pour
+  les `.emf`/`.wmf` (gabarits Altium, vieux exports).
 - **Les vieux projets EAGLE se relisent.** Un `.brd`/`.sch` d'EAGLE 6+
   (XML) passe par l'import vikiCAD — planche aplatie par calque aux couleurs
   EAGLE, schéma avec broches/nets/étiquettes, feuilles multiples côte à

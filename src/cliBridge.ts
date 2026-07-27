@@ -1,10 +1,18 @@
 import { execFile } from "child_process";
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
+import { pathToFileURL } from "url";
 
 export interface ConversionResult {
 	outputPath: string;
+	fromCache: boolean;
+	log: string;
+}
+
+/** Résultat d'une conversion qui produit une page SVG par page du document. */
+export interface PagedConversionResult {
+	pages: string[];
 	fromCache: boolean;
 	log: string;
 }
@@ -106,6 +114,8 @@ export interface ToolPaths {
 	gerbvPath: string;
 	python3Path: string;
 	altiumPyPath: string;
+	sofficePath: string;
+	pdftocairoPath: string;
 }
 
 /** STEP → OBJ via vikicad-cli (import puis export), tout hors-ligne. */
@@ -450,4 +460,130 @@ export async function convertSchdocToSvg(
 	writeFileSync(svgPath, stdout, "utf-8");
 	writeMeta(cacheDir, key, [sourcePath]);
 	return { outputPath: svgPath, fromCache: false, log: stderr };
+}
+
+/**
+ * Bibliothèque Altium .SchLib → planche-contact SVG via schlibgrid.py
+ * (script à nous, dans le même dossier que le python-altium vendorisé).
+ */
+export async function convertSchlibToSvg(
+	tools: ToolPaths,
+	sourcePath: string,
+	cacheDir: string,
+	opts: { force?: boolean } = {}
+): Promise<ConversionResult> {
+	mkdirSync(cacheDir, { recursive: true });
+	const key = cacheKey(`schlibgrid:${sourcePath}`);
+
+	if (!opts.force) {
+		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "svg");
+		if (cached) return { outputPath: cached, fromCache: true, log: "" };
+	}
+
+	const scriptPath = join(dirname(tools.altiumPyPath), "schlibgrid.py");
+	const svgPath = join(cacheDir, `${key}.svg`);
+	const { stdout, stderr } = await execFileP(tools.python3Path, [scriptPath, sourcePath], {
+		cwd: dirname(tools.altiumPyPath),
+	});
+	assertSvgContent(stdout, "schlibgrid", stderr);
+	writeFileSync(svgPath, stdout, "utf-8");
+	writeMeta(cacheDir, key, [sourcePath]);
+	return { outputPath: svgPath, fromCache: false, log: stderr };
+}
+
+// LibreOffice ne tolère qu'une instance à la fois par profil utilisateur :
+// on met les conversions en file (profil partagé dans le cache) plutôt que
+// de payer un profil jetable par document.
+let sofficeChain: Promise<unknown> = Promise.resolve();
+function withSoffice<T>(job: () => Promise<T>): Promise<T> {
+	const next = sofficeChain.then(job, job);
+	sofficeChain = next.catch(() => undefined);
+	return next;
+}
+
+/** pdfinfo vit dans le même paquet (poppler-utils) que pdftocairo : on le
+ * cherche à côté, sinon dans le PATH. */
+function pdfinfoPathFrom(pdftocairoPath: string): string {
+	const sibling = join(dirname(pdftocairoPath), "pdfinfo");
+	return existsSync(sibling) ? sibling : "pdfinfo";
+}
+
+/**
+ * Dessin lisible par LibreOffice Draw (Visio .vsd/.vsdx, métafichiers
+ * .emf/.wmf) → une page SVG par page du document, via PDF intermédiaire :
+ * soffice --headless → PDF, pdfinfo → nombre de pages, pdftocairo -svg →
+ * chaque page. Le PDF ne survit pas à la conversion.
+ */
+export async function convertDrawToSvgPages(
+	tools: ToolPaths,
+	sourcePath: string,
+	cacheDir: string,
+	opts: { force?: boolean } = {}
+): Promise<PagedConversionResult> {
+	mkdirSync(cacheDir, { recursive: true });
+	const key = cacheKey(`draw2svg:${sourcePath}`);
+	const countPath = join(cacheDir, `${key}.pagecount`);
+	const pagePath = (n: number) => join(cacheDir, `${key}-p${n}.svg`);
+
+	if (!opts.force) {
+		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "pagecount");
+		if (cached) {
+			const count = Number(readFileSync(countPath, "utf-8"));
+			const pages = Array.from({ length: count }, (_, i) => pagePath(i + 1));
+			if (count >= 1 && pages.every((p) => existsSync(p))) {
+				return { pages, fromCache: true, log: "" };
+			}
+		}
+	}
+
+	// 1) source → PDF (LibreOffice headless, sérialisé)
+	const workDir = join(cacheDir, `${key}.lo`);
+	rmSync(workDir, { recursive: true, force: true });
+	mkdirSync(workDir, { recursive: true });
+	const profileUrl = pathToFileURL(join(cacheDir, "lo-profile")).href;
+	const lo = await withSoffice(() =>
+		execFileP(tools.sofficePath, [
+			"--headless",
+			`-env:UserInstallation=${profileUrl}`,
+			"--convert-to",
+			"pdf",
+			"--outdir",
+			workDir,
+			sourcePath,
+		])
+	);
+	const pdfName = readdirSync(workDir).find((f) => f.toLowerCase().endsWith(".pdf"));
+	if (!pdfName) {
+		throw new ConversionError(
+			"LibreOffice n'a pas produit de PDF (format non reconnu par Draw ?)",
+			`${lo.stdout}\n${lo.stderr}`.trim()
+		);
+	}
+	const pdfPath = join(workDir, pdfName);
+
+	// 2) nombre de pages
+	const info = await execFileP(pdfinfoPathFrom(tools.pdftocairoPath), [pdfPath]);
+	const pagesMatch = /^Pages:\s+(\d+)/m.exec(info.stdout);
+	if (!pagesMatch) {
+		throw new ConversionError("pdfinfo n'a pas donné le nombre de pages", info.stdout + info.stderr);
+	}
+	const count = Number(pagesMatch[1]);
+
+	// 3) une page SVG par page
+	const logs: string[] = [lo.stderr.trim()];
+	const pages: string[] = [];
+	for (let n = 1; n <= count; n++) {
+		const out = pagePath(n);
+		const res = await execFileP(tools.pdftocairoPath, ["-svg", "-f", String(n), "-l", String(n), pdfPath, out]);
+		if (res.stderr.trim()) logs.push(res.stderr.trim());
+		if (!existsSync(out)) {
+			throw new ConversionError(`pdftocairo n'a pas produit la page ${n}`, logs.join("\n"));
+		}
+		pages.push(out);
+	}
+
+	rmSync(workDir, { recursive: true, force: true });
+	writeFileSync(countPath, String(count), "utf-8");
+	writeMeta(cacheDir, key, [sourcePath]);
+	return { pages, fromCache: false, log: logs.filter(Boolean).join("\n") };
 }
