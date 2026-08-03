@@ -248,10 +248,10 @@ export class Mesh3dView extends FileView {
 
 		scene.add(new THREE.AmbientLight(0xffffff, 0.65));
 		const key = new THREE.DirectionalLight(0xffffff, 1.0);
-		key.position.set(1, 2, 3);
+		key.position.set(1.5, -2, 3);
 		scene.add(key);
 		const fill = new THREE.DirectionalLight(0xffffff, 0.35);
-		fill.position.set(-2, -1, -1.5);
+		fill.position.set(-2, 1.5, -1);
 		scene.add(fill);
 
 		const object = loaded.object;
@@ -280,7 +280,14 @@ export class Mesh3dView extends FileView {
 		const radius = Number.isFinite(sphere.radius) && sphere.radius > 0 ? sphere.radius : 1;
 		camera.near = radius / 100;
 		camera.far = radius * 100;
-		camera.position.copy(sphere.center).add(new THREE.Vector3(1, 0.85, 1).normalize().multiplyScalar(radius * 2.4));
+		// Les modèles vikiCAD/CAO (et les STL) sont Z-VERS-LE-HAUT. Sans cette
+		// ligne, l'orbite tourne autour de l'axe Y (convention three.js) : le
+		// drag horizontal fait CULBUTER la pièce au lieu de la faire pivoter
+		// sur elle-même, et près des pôles le drag vertical meurt d'un côté —
+		// le « clic-glisse qui ne marche pas dans tous les sens ». Même axe
+		// vertical que la vue 3D de vikiCAD (OCCT).
+		camera.up.set(0, 0, 1);
+		camera.position.copy(sphere.center).add(new THREE.Vector3(1, -1, 0.7).normalize().multiplyScalar(radius * 2.4));
 		camera.updateProjectionMatrix();
 
 		const controls = new OrbitControls(camera, renderer.domElement);
