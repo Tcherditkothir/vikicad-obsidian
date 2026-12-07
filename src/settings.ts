@@ -48,6 +48,7 @@ export function guessDefaultSettings(vaultBasePath: string, pluginDir: string): 
 	};
 }
 
+/** Sondage d'un exécutable autonome (interprété par le noyau via son shebang). */
 function checkBinary(path: string, versionArgs: string[]): Promise<{ ok: boolean; detail: string }> {
 	return new Promise((resolve) => {
 		execFile(path, versionArgs, { timeout: 5000 }, (err, stdout, stderr) => {
@@ -60,6 +61,64 @@ function checkBinary(path: string, versionArgs: string[]): Promise<{ ok: boolean
 			}
 			resolve({ ok: true, detail: (stdout || stderr).trim().split("\n")[0] ?? "ok" });
 		});
+	});
+}
+
+/**
+ * Sonde un script Python exactement comme le plugin l'appelle réellement :
+ * avec l'interpréteur `python3` configuré (`python3 altium.py …`, cf.
+ * cliBridge), jamais via le bit exécutable du fichier — un volume ntfs3 ou une
+ * copie de coffre ne le préservent pas. Compile le script, importe les modules
+ * dont il dépend, et rapporte ce qui a été testé.
+ */
+function checkPythonScript(
+	pythonPath: string,
+	scriptPath: string,
+	modules: string[]
+): Promise<{ ok: boolean; detail: string }> {
+	const probe = [
+		"import importlib, sys",
+		"path = sys.argv[1]",
+		"with open(path, 'rb') as fh:",
+		"    compile(fh.read(), path, 'exec')",
+		"seen, missing = [], []",
+		"for name in sys.argv[2:]:",
+		"    try:",
+		"        mod = importlib.import_module(name)",
+		"    except ImportError:",
+		"        missing.append(name)",
+		"    else:",
+		"        seen.append(name + ' ' + str(getattr(mod, '__version__', 'présent')))",
+		"if missing:",
+		"    print('script compilé · module(s) manquant(s) : ' + ', '.join(missing))",
+		"    sys.exit(3)",
+		"print(' · '.join(['script compilé', 'python ' + sys.version.split()[0]] + seen))",
+	].join("\n");
+
+	return new Promise((resolve) => {
+		execFile(
+			pythonPath,
+			["-c", probe, scriptPath, ...modules],
+			{ timeout: 5000 },
+			(err, stdout, stderr) => {
+				const said = `${stdout || ""}\n${stderr || ""}`
+					.split("\n")
+					.map((line) => line.trim())
+					.filter(Boolean)
+					.pop();
+				if (!err) {
+					resolve({ ok: true, detail: said ?? "script compilé" });
+					return;
+				}
+				const errno = (err as NodeJS.ErrnoException).code;
+				resolve({
+					ok: false,
+					detail:
+						said ??
+						(errno === "ENOENT" ? `introuvable : ${pythonPath}` : err.message),
+				});
+			}
+		);
 	});
 }
 
@@ -77,7 +136,15 @@ interface ToolRow {
 	key: ToolPathKey;
 	name: string;
 	desc: string;
+	/**
+	 * `binary` : exécutable autonome sondé directement (versionArgs).
+	 * `python-script` : script Python sondé AVEC l'interpréteur `python3Path`,
+	 * comme le fait cliBridge au moment de l'aperçu.
+	 */
+	probe: "binary" | "python-script";
 	versionArgs: string[];
+	/** Modules Python dont le script dépend, vérifiés par la sonde. */
+	requires?: string[];
 }
 
 const TOOL_ROWS: ToolRow[] = [
@@ -85,42 +152,53 @@ const TOOL_ROWS: ToolRow[] = [
 		key: "vikicadCliPath",
 		name: "vikicad-cli",
 		desc: "CLI de vikiCAD — conversion STEP → OBJ pour la vue 3D.",
+		probe: "binary",
 		versionArgs: ["--help"],
 	},
 	{
 		key: "dwg2dxfPath",
 		name: "dwg2dxf",
 		desc: "GNU LibreDWG — convertit un .dwg en .dxf, lu ensuite nativement.",
+		probe: "binary",
 		versionArgs: ["--version"],
 	},
 	{
 		key: "gerbvPath",
 		name: "gerbv",
 		desc: "Rendu des Gerber RS-274X et perçages Excellon.",
+		probe: "binary",
 		versionArgs: ["--version"],
 	},
 	{
 		key: "python3Path",
 		name: "python3",
 		desc: "Interpréteur pour python-altium (module olefile requis).",
+		probe: "binary",
 		versionArgs: ["--version"],
 	},
 	{
 		key: "altiumPyPath",
 		name: "altium.py",
-		desc: "Script python-altium (vendorisé dans tools/) — schémas .SchDoc.",
+		desc:
+			"Script python-altium (vendorisé dans tools/) — schémas .SchDoc. " +
+			"Testé avec l'interpréteur python3 ci-dessus, comme à l'aperçu : le script " +
+			"n'a pas besoin d'être exécutable.",
+		probe: "python-script",
 		versionArgs: [],
+		requires: ["olefile"],
 	},
 	{
 		key: "sofficePath",
 		name: "soffice",
 		desc: "LibreOffice headless — convertit les dessins Visio .vsd (et .emf/.wmf) en PDF.",
+		probe: "binary",
 		versionArgs: ["--version"],
 	},
 	{
 		key: "pdftocairoPath",
 		name: "pdftocairo",
 		desc: "poppler-utils — découpe le PDF de LibreOffice en pages SVG (pdfinfo doit être son voisin).",
+		probe: "binary",
 		versionArgs: ["-v"],
 	},
 ];
@@ -166,10 +244,12 @@ export class VikicadSettingTab extends PluginSettingTab {
 						.onClick(async () => {
 							const path = this.plugin.settings[row.key];
 							const result =
-								row.versionArgs.length === 0
-									? existsSync(path)
-										? { ok: true, detail: "fichier présent" }
-										: { ok: false, detail: "introuvable" }
+								row.probe === "python-script"
+									? await checkPythonScript(
+											this.plugin.settings.python3Path,
+											path,
+											row.requires ?? []
+									  )
 									: await checkBinary(path, row.versionArgs);
 							statusEl.setText(result.ok ? `✓ ${result.detail}` : `✗ ${result.detail}`);
 							statusEl.className = `vikicad-settings-status ${result.ok ? "ok" : "bad"}`;
