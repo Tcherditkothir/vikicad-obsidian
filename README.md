@@ -22,9 +22,13 @@ Bureau seulement (accès au système de fichiers), et tout tourne hors ligne.
 ## Installation
 
 - [ ] `npm install`
-- [ ] `npm run build`
-- [ ] Lier le dossier dans le coffre :
+- [ ] `npm run build` (produit `main.js` **et** `dxf-worker.js`)
+- [ ] Lier le dossier dans le coffre (le worker est alors à côté du bundle) :
       `ln -s <ce-dossier> <coffre>/.obsidian/plugins/vikicad-viewer`
+      Pour une copie autoportante (coffre synchronisé, volume `ntfs3`) :
+      copier `main.js`, `dxf-worker.js`, `manifest.json`, `styles.css` et `tools/`.
+      **Les deux fichiers JS vont ensemble** : sans `dxf-worker.js`, un DXF de plus
+      de 8 Mo n'est pas analysé (le plugin le refuse au lieu de figer la fenêtre).
 - [ ] Activer « VikiCAD Viewer » dans Obsidian (Préférences ▸ Plugins communautaires)
 - [ ] Vérifier les chemins d'outils dans les préférences du plugin (chaque ligne a un bouton de test)
 

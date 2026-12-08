@@ -4,10 +4,21 @@ import { GERBER_EXTENSIONS } from "./cliBridge";
 /** Extensions que le plugin sait afficher, par ordre d'intérêt de repli. */
 export const VIEWABLE_EXTENSIONS = ["step", "stp", "schdoc", ...GERBER_EXTENSIONS, "dwg", "dxf"];
 
-/** Fichiers affichables dans le dossier du fichier donné et ses sous-dossiers directs. */
-export function collectViewableNeighbors(file: TFile): TFile[] {
+/**
+ * Fichiers affichables dans le dossier du fichier donné et ses sous-dossiers
+ * directs.
+ *
+ * `limit` borne la LISTE rendue, jamais le comptage : sur un dossier de 911
+ * entrées (5,1 Go, mesuré sur « Fond de plan MTL »), rendre les 891 voisins en
+ * `<li>` est inutile et coûteux — le panneau d'erreur doit rester instantané.
+ * `total` dit combien il y en a réellement, pour l'annoncer en clair.
+ */
+export function collectViewableNeighbors(
+	file: TFile,
+	limit = 40
+): { files: TFile[]; total: number } {
 	const parent = file.parent;
-	if (!parent) return [];
+	if (!parent) return { files: [], total: 0 };
 
 	const found: TFile[] = [];
 	const scan = (folder: TFolder, depth: number) => {
@@ -28,7 +39,7 @@ export function collectViewableNeighbors(file: TFile): TFile[] {
 			VIEWABLE_EXTENSIONS.indexOf(a.extension.toLowerCase()) -
 				VIEWABLE_EXTENSIONS.indexOf(b.extension.toLowerCase()) || a.path.localeCompare(b.path)
 	);
-	return found;
+	return { files: found.slice(0, Math.max(0, limit)), total: found.length };
 }
 
 /** Liste cliquable de fichiers du vault (chaque clic ouvre la vue adaptée). */

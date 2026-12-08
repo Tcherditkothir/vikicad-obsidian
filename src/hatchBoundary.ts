@@ -52,14 +52,35 @@ export interface Pt {
  * ignoré par ParseEdge de toute façon ; les points 11/21 qui suivent ne
  * sont pas des 330 et restent en place.)
  */
-export function stripHatchBoundaryRefs(dxfText: string): string {
-	const lines = dxfText.split(/\r?\n/);
-	const out: string[] = [];
+export function stripHatchBoundaryRefs(dxfText: string, chunkChars = 1 << 20): string {
+	const parts: string[] = [];
+	let buf = "";
+	let firstLine = true;
+	const emit = (line: string) => {
+		if (!firstLine) buf += "\n";
+		firstLine = false;
+		buf += line;
+		if (buf.length >= chunkChars) {
+			parts.push(buf);
+			buf = "";
+		}
+	};
+
 	let inHatch = false;
 	let dropping330 = false;
-	for (let i = 0; i + 1 < lines.length; i += 2) {
-		const code = lines[i].trim();
-		const value = lines[i + 1];
+	/** Code lu dont la valeur n'est pas encore arrivée (une tranche peut couper là). */
+	let pendingCode: string | null = null;
+
+	const handleRaw = (rawLine: string) => {
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		if (pendingCode === null) {
+			pendingCode = line;
+			return;
+		}
+		const rawCode = pendingCode;
+		const code = rawCode.trim();
+		const value = line;
+		pendingCode = null;
 		if (code === "0") {
 			inHatch = value.trim() === "HATCH";
 			dropping330 = false;
@@ -67,16 +88,46 @@ export function stripHatchBoundaryRefs(dxfText: string): string {
 		if (inHatch) {
 			if (code === "97") {
 				dropping330 = true;
-				continue;
+				return;
 			}
-			if (code === "330" && dropping330) continue;
+			if (code === "330" && dropping330) return;
 			dropping330 = false;
 		}
-		out.push(lines[i], value);
+		emit(rawCode);
+		emit(value);
+	};
+
+	let pos = 0;
+	const n = dxfText.length;
+	while (pos < n) {
+		let end = Math.min(pos + chunkChars, n);
+		if (end < n) {
+			// La tranche doit finir sur une ligne ENTIÈRE, sinon la fin de ligne
+			// serait traitée comme une ligne à elle seule (décalage de parité) :
+			// on avance jusqu'au prochain saut, jamais en arrière.
+			const nl = dxfText.indexOf("\n", end);
+			end = nl === -1 ? n : nl + 1;
+		}
+		const chunk = dxfText.slice(pos, end);
+		pos = end;
+		let start = 0;
+		while (start < chunk.length) {
+			const nl = chunk.indexOf("\n", start);
+			if (nl === -1) {
+				handleRaw(chunk.slice(start));
+				start = chunk.length;
+			} else {
+				handleRaw(chunk.slice(start, nl));
+				start = nl + 1;
+			}
+		}
 	}
-	if (lines.length % 2 === 1) out.push(lines[lines.length - 1]);
-	return out.join("\n");
+	// Ligne orpheline finale (nombre impair de lignes) : rendue telle quelle.
+	if (pendingCode !== null) emit(pendingCode);
+	parts.push(buf);
+	return parts.join("");
 }
+
 
 /** Tolérance d'appariement des extrémités, relative à l'étendue du contour. */
 export function chainTolerance(seqs: Pt[][]): number {

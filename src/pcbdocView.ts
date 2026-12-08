@@ -40,7 +40,7 @@ export class PcbdocView extends FileView {
 		});
 
 		const neighbors = collectViewableNeighbors(file);
-		if (neighbors.length === 0) {
+		if (neighbors.total === 0) {
 			panel.createEl("p", {
 				text:
 					"Aucun export affichable trouvé à côté de ce fichier. " +
@@ -49,6 +49,12 @@ export class PcbdocView extends FileView {
 			});
 			return;
 		}
-		renderNeighborList(this.app, panel, neighbors);
+		renderNeighborList(this.app, panel, neighbors.files);
+		if (neighbors.total > neighbors.files.length) {
+			panel.createEl("p", {
+				text: `… et ${neighbors.total - neighbors.files.length} autre(s) fichier(s) affichable(s) dans le même dossier.`,
+				cls: "vikicad-muted",
+			});
+		}
 	}
 }

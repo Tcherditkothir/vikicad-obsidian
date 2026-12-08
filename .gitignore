@@ -1,6 +1,7 @@
 node_modules/
 main.js
 main.js.map
+dxf-worker.js
 cache/
 *.log
 .DS_Store
