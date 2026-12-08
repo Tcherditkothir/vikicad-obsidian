@@ -49,7 +49,162 @@ export interface DxfVerdict {
 	endRecord: string;
 }
 
+/** Compteurs du contrôle de lisibilité : ce que `validateDxfText` mesure. */
+export interface DxfCounters {
+	/** Nombre de paires code/valeur lues. */
+	records: number;
+	/** Lignes-code non numériques (valeur coupée par dwg2dxf : informatif). */
+	malformed: number;
+	sections: number;
+	endsecs: number;
+	/** Sections ENTITIES rencontrées (0 = dxf-viewer n'a aucune entité à rendre). */
+	entitiesSections: number;
+	/** Arêtes de hachure à type de courbe invalide (hors 1..4). */
+	hatchInvalid: number;
+	/** Dernier enregistrement, sous la forme « code/valeur ». */
+	endRecord: string;
+}
+
 const EDGE_CURVE_TYPES: { [k: string]: true } = { "1": true, "2": true, "3": true, "4": true };
+
+/**
+ * Verdict rendu à partir des seuls compteurs. Une seule source de vérité pour
+ * les phrases de refus : `validateDxfText` (fichiers courts, tests du corpus) et
+ * la machine en flux `DxfStreamMachine` (fichiers de plusieurs centaines de Mo)
+ * doivent refuser exactement les mêmes fichiers avec exactement les mêmes mots.
+ */
+export function verdictFromCounters(c: DxfCounters): DxfVerdict {
+	const endOk = c.endRecord === "0/ENDSEC" || c.endRecord === "0/EOF";
+	const balanced = c.sections > 0 && c.sections === c.endsecs;
+
+	let reason: string | null = null;
+	if (c.records === 0) reason = "fichier DXF vide";
+	else if (c.hatchInvalid > 0)
+		reason =
+			`${c.hatchInvalid} arête(s) de hachure à type de courbe invalide (groupe 72 hors 1..4) : ` +
+			"LibreDWG a écrit une hachure inutilisable et dxf-viewer boucle dessus";
+	else if (c.entitiesSections === 0)
+		reason =
+			"aucune section ENTITIES : LibreDWG range ses entités dans BLOCKS, " +
+			"dxf-viewer n'a donc rien à afficher";
+	else if (!endOk) reason = `le fichier ne se termine pas sur « 0/ENDSEC » (dernier : ${c.endRecord || "rien"})`;
+	else if (!balanced) reason = `sections déséquilibrées : ${c.sections} ouverte(s), ${c.endsecs} fermée(s)`;
+
+	return {
+		ok: reason === null,
+		reason,
+		records: c.records,
+		malformed: c.malformed,
+		sections: c.sections,
+		endsecs: c.endsecs,
+		entitiesSections: c.entitiesSections,
+		hatchInvalid: c.hatchInvalid,
+		endRecord: c.endRecord,
+	};
+}
+
+/**
+ * Machine à compteurs du contrôle, alimentée ligne par ligne. Utilisée par la
+ * lecture en flux (elle voit défiler les mêmes lignes brutes que
+ * `validateDxfText` verrait d'un bloc).
+ */
+export class DxfCounterMachine {
+	records = 0;
+	malformed = 0;
+	sections = 0;
+	endsecs = 0;
+	entitiesSections = 0;
+	hatchInvalid = 0;
+	endRecord = "";
+	private expectCode = true;
+	private code = "";
+	/** Enregistrement courant (valeur d'un code 0), en majuscules. */
+	private record = "";
+	/** Le groupe précédent était 0/SECTION : le prochain 2/… est un nom de section. */
+	private afterSection = false;
+	/** Nature du chemin de hachure en cours : "" | "edge" | "polyline". */
+	private pathKind = "";
+
+	/**
+	 * Alimente avec toutes les lignes complètes de `text[from, to)`.
+	 * `to` doit tomber sur un début de ligne (fin de flux comprise).
+	 */
+	feedRange(text: string, from: number, to: number): void {
+		let pos = from;
+		while (pos < to) {
+			const nl = text.indexOf("\n", pos);
+			if (nl === -1 || nl >= to) {
+				this.feed(text.slice(pos, to));
+				return;
+			}
+			this.feed(text.slice(pos, nl));
+			pos = nl + 1;
+		}
+	}
+
+	/** Alimente avec une ligne BRUTE (sans son saut de ligne ; « \r » final toléré). */
+	feed(rawLine: string): void {
+		let line = rawLine;
+		if (line.endsWith("\r")) line = line.slice(0, -1);
+		const v = line.trim();
+
+		if (this.expectCode) {
+			if (v === "") return;
+			if (/^-?\d+$/.test(v)) {
+				this.code = v;
+				this.expectCode = false;
+			} else {
+				this.malformed++; // valeur coupée : reste en attente d'un code
+			}
+			return;
+		}
+
+		this.records++;
+		if (this.code === "0") {
+			this.record = v.toUpperCase();
+			this.endRecord = "0/" + v;
+			this.afterSection = this.record === "SECTION";
+			if (this.record === "SECTION") this.sections++;
+			else if (this.record === "ENDSEC") this.endsecs++;
+			this.pathKind = "";
+		} else {
+			this.endRecord = this.code + "/" + v;
+			if (this.afterSection && this.code === "2") {
+				if (v.toUpperCase() === "ENTITIES") this.entitiesSections++;
+				this.afterSection = false;
+			}
+			if (this.record === "HATCH") {
+				if (this.code === "92") this.pathKind = (Number(v) & 2) !== 0 ? "polyline" : "edge";
+				else if (this.code === "72" && this.pathKind === "edge" && EDGE_CURVE_TYPES[v] !== true)
+					this.hatchInvalid++;
+			}
+		}
+		this.expectCode = true;
+	}
+
+	/**
+	 * Fin de flux. `endedWithNewline` reproduit le dernier tour de boucle de
+	 * `validateDxfText` : un fichier qui finit sur un saut de ligne juste après
+	 * une valeur compte une paire de plus (valeur vide) — c'est ce qui fait
+	 * apparaître `records` = 25 844 626 sur le DXF du plan de 75 Mo.
+	 */
+	end(endedWithNewline: boolean): DxfCounters {
+		if (endedWithNewline && !this.expectCode) {
+			this.records++;
+			this.endRecord = `${this.code}/`;
+			this.expectCode = true;
+		}
+		return {
+			records: this.records,
+			malformed: this.malformed,
+			sections: this.sections,
+			endsecs: this.endsecs,
+			entitiesSections: this.entitiesSections,
+			hatchInvalid: this.hatchInvalid,
+			endRecord: this.endRecord,
+		};
+	}
+}
 
 /** Parcourt le texte par lignes sans matérialiser un tableau de millions d'entrées. */
 export function validateDxfText(text: string): DxfVerdict {
@@ -115,25 +270,7 @@ export function validateDxfText(text: string): DxfVerdict {
 		if (pos > n) break;
 	}
 
-	const endOk = endRecord === "0/ENDSEC" || endRecord === "0/EOF";
-	const balanced = sections > 0 && sections === endsecs;
-
-	let reason: string | null = null;
-	if (records === 0) reason = "fichier DXF vide";
-	else if (hatchInvalid > 0)
-		reason =
-			`${hatchInvalid} arête(s) de hachure à type de courbe invalide (groupe 72 hors 1..4) : ` +
-			"LibreDWG a écrit une hachure inutilisable et dxf-viewer boucle dessus";
-	else if (entitiesSections === 0)
-		reason =
-			"aucune section ENTITIES : LibreDWG range ses entités dans BLOCKS, " +
-			"dxf-viewer n'a donc rien à afficher";
-	else if (!endOk) reason = `le fichier ne se termine pas sur « 0/ENDSEC » (dernier : ${endRecord || "rien"})`;
-	else if (!balanced) reason = `sections déséquilibrées : ${sections} ouverte(s), ${endsecs} fermée(s)`;
-
-	return {
-		ok: reason === null,
-		reason,
+	return verdictFromCounters({
 		records,
 		malformed,
 		sections,
@@ -141,5 +278,5 @@ export function validateDxfText(text: string): DxfVerdict {
 		entitiesSections,
 		hatchInvalid,
 		endRecord,
-	};
+	});
 }

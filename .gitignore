@@ -8,3 +8,4 @@ cache/
 verify/
 __pycache__/
 *.pyc
+tests/.build/
