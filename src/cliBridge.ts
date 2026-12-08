@@ -3,7 +3,15 @@ import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { pathToFileURL } from "url";
+import { MAX_STREAM_BYTES, overBudgetMessage } from "./dxfBudget";
 import { prepareDxfArtifact } from "./dxfPrepFile";
+import {
+	DwgRouteDecision,
+	dwgAttemptOrder,
+	dwgCacheLogicalId,
+	parseDwgRouteReply,
+	routeurInjoignable,
+} from "./dwgRoute";
 
 export interface ConversionResult {
 	outputPath: string;
@@ -25,11 +33,14 @@ export class ConversionError extends Error {
 	 * - `"unusable"`  : l'outil a rendu un code de succès mais son DXF est
 	 *   inutilisable (contrôle `validateDxfText`) — le fichier source n'est pas
 	 *   forcément corrompu, c'est la conversion qui l'est.
+	 * - `"too-large"` : le DXF dépasse le budget de lecture de la fenêtre : il
+	 *   n'est ni préparé ni analysé, et aucune autre voie n'est tentée (les
+	 *   autres produiraient plus gros ou moins complet, jamais mieux).
 	 */
 	constructor(
 		message: string,
 		public readonly log: string,
-		public readonly kind: "refused" | "unusable" | undefined = undefined
+		public readonly kind: "refused" | "unusable" | "too-large" | undefined = undefined
 	) {
 		super(message);
 	}
@@ -80,13 +91,13 @@ const INVALID_TTL_MS = 15 * 60 * 1000;
 function execFileP(
 	cmd: string,
 	args: string[],
-	opts: { cwd?: string } = {}
+	opts: { cwd?: string; timeoutMs?: number } = {}
 ): Promise<{ stdout: string; stderr: string }> {
 	return new Promise((resolve, reject) => {
 		execFile(
 			cmd,
 			args,
-			{ timeout: 120_000, maxBuffer: 256 * 1024 * 1024, cwd: opts.cwd },
+			{ timeout: opts.timeoutMs ?? 120_000, maxBuffer: 256 * 1024 * 1024, cwd: opts.cwd },
 			(err, stdout, stderr) => {
 				if (err) {
 					const notFound = (err as NodeJS.ErrnoException).code === "ENOENT";
@@ -201,6 +212,9 @@ export function cachedInvalidReason(cacheDir: string, logicalId: string, sourceP
  * Enterre une conversion inutilisable : supprime l'artefact du cache (il ne
  * doit JAMAIS être redonné au parseur) et retient la raison. Sur un coffre
  * synchronisé, cela rend aussi les dizaines de Mo au disque.
+ *
+ * `logicalId` est l'identité logique employée par la conversion (préfixée,
+ * cf. `dxfCacheLogicalId` et `dwgCacheLogicalId`).
  */
 export function markConversionUnusable(
 	cacheDir: string,
@@ -208,7 +222,22 @@ export function markConversionUnusable(
 	sourcePath: string,
 	reason: string
 ): void {
-	const key = cacheKey(logicalId);
+	markConversionUnusableByKey(cacheDir, cacheKey(logicalId), sourcePath, reason);
+}
+
+/**
+ * Le même verdict, adressé par la CLÉ de cache. Un DXF produit par une
+ * conversion vit sous `<cacheDir>/<clé>.dxf` : son nom de fichier EST la clé,
+ * donc un appelant qui n'a que le chemin du DXF (le panneau d'erreur) peut
+ * enterrer le verdict exactement sous l'entrée que la conversion relira, sans
+ * rejouer la décision d'aiguillage.
+ */
+export function markConversionUnusableByKey(
+	cacheDir: string,
+	key: string,
+	sourcePath: string,
+	reason: string
+): void {
 	for (const ext of ["dxf", "vkd", "obj", "svg"]) {
 		rmSync(join(cacheDir, `${key}.${ext}`), { force: true });
 	}
@@ -225,6 +254,17 @@ export function markConversionUnusable(
 	} catch {
 		// disque plein ou source disparue : le cache restera simplement sans verdict
 	}
+}
+
+/**
+ * La clé de cache d'un DXF produit par une conversion : son nom de fichier la
+ * porte (`<clé>.dxf`). Utilisée par les panneaux d'erreur pour adresser le
+ * verdict au bon endroit.
+ */
+export function conversionKeyOfDxf(dxfPath: string): string {
+	const cut = Math.max(dxfPath.lastIndexOf("/"), dxfPath.lastIndexOf("\\"));
+	const base = cut >= 0 ? dxfPath.slice(cut + 1) : dxfPath;
+	return base.endsWith(".dxf") ? base.slice(0, -4) : cacheKey(dxfPath);
 }
 
 /**
@@ -268,6 +308,21 @@ async function assertUsableDxf(
 	const verdict = meta.verdict;
 	rmSync(dxfPath, { force: true });
 	throw new ConversionError(`${label} a produit un DXF inutilisable — ${verdict.reason}`, log, "unusable");
+}
+
+/**
+ * Refuse un DXF au-delà du budget de lecture AVANT de le préparer : préparer
+ * 2,4 Go de texte pour que la vue le refuse ensuite coûtait ~40 s et 2,4 Go de
+ * disque (mesuré sur `Fond de plan montreal Natacha.dwg`). Le verdict est
+ * FINAL (`too-large`) : aucune autre voie n'est tentée, parce qu'elle rendrait
+ * un dessin plus gros ou moins complet — jamais mieux.
+ */
+function assertWithinBudget(dxfPath: string): void {
+	const bytes = statSync(dxfPath).size;
+	if (bytes > MAX_STREAM_BYTES) {
+		rmSync(dxfPath, { force: true });
+		throw new ConversionError(overBudgetMessage(bytes), "", "too-large");
+	}
 }
 
 export interface ToolPaths {
@@ -429,22 +484,62 @@ export async function convertEagleToDxf(
 	writeMeta(cacheDir, key, [sourcePath], true);
 	return { outputPath: dxfPath, fromCache: false, log };
 }
+/**
+ * La décision d'aiguillage DWG, demandée AU PRODUIT (`vikicad-cli dwg-route`).
+ *
+ * Le plugin n'a pas de table des versions : il lit celle de vikiCAD
+ * (`core/io/DwgRoute.cpp`), qui sert aussi le CLI et la GUI. Coût : un
+ * processus qui lit six octets, sans import ni conversion.
+ */
+export async function askDwgRoute(tools: ToolPaths, sourcePath: string): Promise<DwgRouteDecision> {
+	if (!tools.vikicadCliPath) return routeurInjoignable("le chemin de vikicad-cli n'est pas configuré");
+	try {
+		const { stdout } = await execFileP(tools.vikicadCliPath, ["dwg-route", sourcePath], {
+			timeoutMs: 20_000,
+		});
+		return parseDwgRouteReply(stdout) ?? routeurInjoignable("réponse illisible de vikicad-cli dwg-route");
+	} catch (err) {
+		return routeurInjoignable((err as Error).message);
+	}
+}
+
+/**
+ * Entrées de cache de l'ANCIENNE voie DWG (clé = chemin seul, dwg2dxf d'abord,
+ * avant que vikiCAD ne lise le DWG nativement) : elles ne sont plus jamais
+ * relues — la clé porte désormais le producteur — et on les retire pour rendre
+ * le disque d'un coffre synchronisé. Les autres artefacts (OBJ, SVG, VKD) du
+ * même fichier ne sont pas touchés : ils ont leur propre préfixe de clé.
+ */
+function dropLegacyDwgEntry(cacheDir: string, sourcePath: string): void {
+	const legacy = cacheKey(sourcePath);
+	for (const ext of ["dxf", "meta.json"]) {
+		rmSync(join(cacheDir, `${legacy}.${ext}`), { force: true });
+	}
+	// L'artefact préparé du DXF de l'ancienne voie : sa clé est celle du chemin
+	// du DXF, donc celle de l'ancienne clé + « .dxf ».
+	const legacyDxf = join(cacheDir, `${legacy}.dxf`);
+	const prepKey = cacheKeyOf(legacyDxf);
+	for (const ext of ["prep", "prep.json"]) {
+		rmSync(join(cacheDir, `${prepKey}.${ext}`), { force: true });
+	}
+}
 
 /**
  * DWG → DXF pour lecture native par dxf-viewer.
  *
- * Voie primaire : **dwg2dxf (GNU LibreDWG)**, une seule passe, la plus FIDÈLE.
- * Passer par vikiCAD (import puis ré-export DXF) fait un aller-retour qui perd de
- * l'information : mesuré sur `Domaine_Bichonnerie_BelleMaison.dwg`, les 22 styles
- * de cote du dessin sont écrasés en un seul « Standard », les MTEXT deviennent des
- * TEXT, et surtout les cotes référencent « STANDARD » alors que la table déclare
- * « Standard » — dxf-viewer cherchant sans tolérance de casse, il ne trouve pas le
- * style et retombe sur les variables d'en-tête (DIMTXT 2,5 × DIMSCALE 2,5 = 6,25
- * au lieu de 0,18), d'où des cotes 35× trop grandes signalées par Lex. dwg2dxf
- * sort les 22 styles avec une casse exacte. (De toute façon, pour un DWG 2018+
- * vikiCAD appelle dwg2dxf en interne : le passage par vikiCAD n'ajoute qu'une
- * perte.) Secours : vikiCAD, dont le lecteur DWG encaisse des fichiers que
- * LibreDWG refuse.
+ * L'ORDRE des voies vient du routeur du produit (`core/io/DwgRoute.cpp` via
+ * `vikicad-cli dwg-route`), plus d'une préférence locale :
+ * - génération que le lecteur natif de vikiCAD décode (AC1015, AC1021-AC1023,
+ *   AC1024, AC1027, AC1032) -> **vikiCAD d'abord**, sans convertisseur
+ *   obligatoire ; dwg2dxf n'est qu'un secours s'il est configuré ;
+ * - génération qu'il ne décode pas (AC1018, R13/R14) -> **dwg2dxf d'abord**
+ *   quand il est configuré (il est le seul à les lire), vikiCAD ensuite ;
+ * - refus du routeur -> refus immédiat, motivé, sans conversion ;
+ * - routeur injoignable (CLI absent) -> vikiCAD d'abord, dwg2dxf en secours.
+ *
+ * Chaque DXF produit passe le contrôle de lisibilité (`assertUsableDxf`) avant
+ * d'entrer dans le cache ou d'être donné à dxf-viewer : c'est ce qui empêche un
+ * DXF tronqué de figer la fenêtre (mesuré le 2026-12-07).
  */
 export async function convertDwgToDxf(
 	tools: ToolPaths,
@@ -453,73 +548,124 @@ export async function convertDwgToDxf(
 	opts: { force?: boolean } = {}
 ): Promise<ConversionResult> {
 	mkdirSync(cacheDir, { recursive: true });
-	const key = cacheKey(sourcePath);
 
-	// Verdict déjà rendu sur ce fichier : inutile de reconvertir, on le dit.
-	const unusable = cachedInvalidReason(cacheDir, sourcePath, sourcePath);
+	const decision = await askDwgRoute(tools, sourcePath);
+	const dwg2dxfConfigured = (tools.dwg2dxfPath ?? "").trim() !== "";
+	const logicalId = dwgCacheLogicalId(decision, sourcePath, dwg2dxfConfigured);
+	const key = cacheKey(logicalId);
+	dropLegacyDwgEntry(cacheDir, sourcePath);
+
+	const routeLine = decision.fromProduct
+		? decision.line || `reader: ${decision.kind}`
+		: `${decision.line} (${decision.reason})`;
+
+	// Verdict déjà rendu sur ce fichier ET cette voie : inutile de reconvertir.
+	const unusable = cachedInvalidReason(cacheDir, logicalId, sourcePath);
 	if (unusable && !opts.force) {
-		throw new ConversionError(`Conversion inutilisable : ${unusable}`, "", "unusable");
+		throw new ConversionError(`Conversion inutilisable : ${unusable}`, routeLine, "unusable");
+	}
+
+	// Le produit refuse ce DWG : aucun convertisseur n'est lancé.
+	if (decision.kind === "refused") {
+		const why = [decision.reason, decision.remedy].filter(Boolean).join(" — ");
+		throw new ConversionError(
+			`vikiCAD refuse ce DWG${decision.label ? ` (${decision.label})` : ""} : ${why || "cause non rapportée"}`,
+			routeLine,
+			"refused"
+		);
 	}
 
 	if (!opts.force) {
 		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "dxf", true);
-		if (cached) return { outputPath: cached, fromCache: true, log: "" };
+		if (cached) return { outputPath: cached, fromCache: true, log: routeLine };
 	}
 
 	const dxfPath = join(cacheDir, `${key}.dxf`);
-	try {
-		const { stdout, stderr } = await execFileP(tools.dwg2dxfPath, ["-o", dxfPath, sourcePath]);
-		if (!existsSync(dxfPath)) throw new ConversionError("dwg2dxf n'a pas produit de DXF", stdout + stderr);
-		await assertUsableDxf(cacheDir, dxfPath, "dwg2dxf", stderr);
-		writeMeta(cacheDir, key, [sourcePath], true);
-		return { outputPath: dxfPath, fromCache: false, log: stderr };
-	} catch (primaryErr) {
-		const pe = primaryErr as ConversionError;
+	const vkdPath = join(cacheDir, `${key}.vkd`);
+	const logs: string[] = [routeLine];
+	const failures: Array<{ via: string; error: ConversionError }> = [];
+
+	// dwg2dxf n'est tenté que s'il est configuré : le réglage est un SECOURS
+	// facultatif, pas une dépendance (le lecteur natif lit tout le corpus). Son
+	// ordre vient de dwgRoute.ts, avec la raison de fidélité mesurée.
+	const order = dwgAttemptOrder(decision, dwg2dxfConfigured);
+
+	for (const via of order) {
 		try {
-			const vkdPath = join(cacheDir, `${key}.vkd`);
 			let log = "";
-			const importRes = await execFileP(tools.vikicadCliPath, ["import", sourcePath, "--save-as", vkdPath]);
-			log += importRes.stdout + importRes.stderr;
-			const exportRes = await execFileP(tools.vikicadCliPath, ["export", vkdPath, dxfPath]);
-			log += exportRes.stdout + exportRes.stderr;
-			if (!existsSync(dxfPath)) throw new ConversionError("vikiCAD n'a pas produit de DXF", log);
-			await assertUsableDxf(cacheDir, dxfPath, "vikiCAD", log);
+			if (via === "vikicad") {
+				// Import natif puis export DXF : le chemin du produit. Les délais
+				// sont larges — le plan de 75 Mo coûte ~25 s à la lecture seule.
+				const importRes = await execFileP(
+					tools.vikicadCliPath,
+					["import", sourcePath, "--save-as", vkdPath],
+					{ timeoutMs: 300_000 }
+				);
+				log += importRes.stdout + importRes.stderr;
+				const exportRes = await execFileP(tools.vikicadCliPath, ["export", vkdPath, dxfPath], {
+					timeoutMs: 300_000,
+				});
+				log += exportRes.stdout + exportRes.stderr;
+				if (!existsSync(dxfPath)) throw new ConversionError("vikiCAD n'a pas produit de DXF", log);
+				assertWithinBudget(dxfPath);
+				await assertUsableDxf(cacheDir, dxfPath, "vikiCAD", log);
+			} else {
+				const res = await execFileP(tools.dwg2dxfPath, ["-o", dxfPath, sourcePath], {
+					timeoutMs: 300_000,
+				});
+				log = res.stdout + res.stderr;
+				if (!existsSync(dxfPath))
+					throw new ConversionError("dwg2dxf n'a pas produit de DXF", log);
+				assertWithinBudget(dxfPath);
+				await assertUsableDxf(cacheDir, dxfPath, "dwg2dxf", log);
+			}
 			writeMeta(cacheDir, key, [sourcePath], true);
+			logs.push(log);
 			// Le .vkd intermédiaire (35 Mo sur un plan de bâtiment) n'est pas
 			// l'artefact du cache : le DXF l'est. On le supprime, avec son
-			// journal SQLite, pour ne pas gonfler un coffre synchronisé.
-			for (const leftover of [`${vkdPath}`, `${vkdPath}-shm`, `${vkdPath}-wal`]) {
-				rmSync(leftover, { force: true });
+			// journal SQLite, pour ne pas gonfler le disque.
+			if (via === "vikicad") {
+				for (const leftover of [`${vkdPath}`, `${vkdPath}-shm`, `${vkdPath}-wal`]) {
+					rmSync(leftover, { force: true });
+				}
 			}
-			return { outputPath: dxfPath, fromCache: false, log: `[dwg2dxf a échoué, converti par vikiCAD]\n${log}` };
-		} catch (fallbackErr) {
-			const fe = fallbackErr as ConversionError;
-			if (fe.kind === "unusable") {
-				// Les deux voies ont rendu un code de succès avec un DXF inutilisable :
-				// on enterre la conversion pour que la réouverture réponde tout de suite.
-				markConversionUnusable(cacheDir, sourcePath, sourcePath, fe.message);
-				throw new ConversionError(`Conversion inutilisable : ${fe.message}`, fe.log, "unusable");
-			}
-			if (pe.kind === "unusable") {
-				// La voie principale a écrit un DXF inutilisable et la voie de secours
-				// n'a pas abouti (elle peut coûter des minutes) : on retient le verdict
-				// pour que la réouverture réponde immédiatement au lieu de refaire
-				// cette double tentative.
-				markConversionUnusable(
-					cacheDir,
-					sourcePath,
-					sourcePath,
-					`${pe.message} ; secours vikiCAD : ${fe.message}`
-				);
-			}
-			throw new ConversionError(
-				`Aucune des deux voies n'a pu lire ce DWG.\n— dwg2dxf : ${pe.message}\n— vikiCAD : ${fe.message}`,
-				`${pe.log ?? ""}\n---\n${fe.log ?? ""}`.trim()
-			);
+			return {
+				outputPath: dxfPath,
+				fromCache: false,
+				log: logs.filter(Boolean).join("\n"),
+			};
+		} catch (err) {
+			const ce = err as ConversionError;
+			if (ce.kind === "unusable") rmSync(dxfPath, { force: true });
+			failures.push({ via, error: ce });
+			// Hors budget : inutile d'essayer l'autre voie, elle ne peut pas
+			// rendre un DXF plus petit ET complet. Le verdict est enterré.
+			if (ce.kind === "too-large") break;
 		}
 	}
-}
 
+	// Toutes les voies ont échoué. Un DXF inutilisable — ou hors budget, ce qui
+	// est un verdict de même nature — est retenu (la réouverture répond tout de
+	// suite avec la même phrase) ; un simple refus, non.
+	const unusableFailure = failures.find(
+		(f) => f.error.kind === "unusable" || f.error.kind === "too-large"
+	);
+	const summary = failures
+		.map((f) => `— ${f.via === "vikicad" ? "vikiCAD (lecture native)" : "dwg2dxf"} : ${f.error.message}`)
+		.join("\n");
+	if (unusableFailure) {
+		markConversionUnusable(cacheDir, logicalId, sourcePath, unusableFailure.error.message);
+		const kind = unusableFailure.error.kind === "too-large" ? "too-large" : "unusable";
+		throw new ConversionError(`Conversion inutilisable : ${unusableFailure.error.message}`, summary, kind);
+	}
+	if (failures.length === 0) {
+		throw new ConversionError(
+			"Aucune voie de conversion n'est disponible : configure vikicad-cli (ou, en secours, dwg2dxf) dans les réglages du plugin.",
+			routeLine
+		);
+	}
+	throw new ConversionError(`Aucune des voies disponibles n'a pu lire ce DWG.\n${summary}`, summary);
+}
 
 /** Extensions Gerber/perçage prises en charge (sans .txt, trop générique pour
     être capturé). gm13/gm15/gm16 = calques mécaniques Altium, gpt/gpb = plans

@@ -33,11 +33,14 @@ export function guessDefaultSettings(vaultBasePath: string, pluginDir: string): 
 		join(vaultBasePath, "_1_Projets", "vikicad", "build", "release", "cli", "vikicad-cli"),
 		join(vaultBasePath, "_1_Projets", "vikicad", "build", "debug", "cli", "vikicad-cli"),
 	];
+	// dwg2dxf est un SECOURS facultatif : s'il n'est pas là, le réglage reste
+	// vide et le panneau le dit sans le compter comme une erreur (le lecteur
+	// natif de vikiCAD lit les DWG du corpus, docs/DWG_NATIF.md §5).
 	const dwg2dxfCandidates = [join(homedir(), ".local", "bin", "dwg2dxf")];
 
 	return {
 		vikicadCliPath: cliCandidates.find((p) => existsSync(p)) ?? "vikicad-cli",
-		dwg2dxfPath: dwg2dxfCandidates.find((p) => existsSync(p)) ?? "dwg2dxf",
+		dwg2dxfPath: dwg2dxfCandidates.find((p) => existsSync(p)) ?? "",
 		gerbvPath: "/usr/bin/gerbv",
 		python3Path: "/usr/bin/python3",
 		altiumPyPath: join(pluginDir, "tools", "python-altium", "altium.py"),
@@ -145,6 +148,12 @@ interface ToolRow {
 	versionArgs: string[];
 	/** Modules Python dont le script dépend, vérifiés par la sonde. */
 	requires?: string[];
+	/**
+	 * Outil FACULTATIF : un chemin vide est un état normal (pas une erreur), et
+	 * la sonde n'est pas lancée. dwg2dxf est un secours — le lecteur natif de
+	 * vikiCAD lit les DWG du corpus sans lui (docs/DWG_NATIF.md).
+	 */
+	optional?: boolean;
 }
 
 const TOOL_ROWS: ToolRow[] = [
@@ -158,9 +167,13 @@ const TOOL_ROWS: ToolRow[] = [
 	{
 		key: "dwg2dxfPath",
 		name: "dwg2dxf",
-		desc: "GNU LibreDWG — convertit un .dwg en .dxf, lu ensuite nativement.",
+		desc:
+			"FACULTATIF — secours de conversion (GNU LibreDWG) pour les DWG que le lecteur " +
+			"natif de vikiCAD ne décode pas (AC1018, R13/R14). Laisser vide : vikiCAD lit le " +
+			"corpus (R2000, R2007, R2010-R2018) sans convertisseur.",
 		probe: "binary",
 		versionArgs: ["--version"],
+		optional: true,
 	},
 	{
 		key: "gerbvPath",
@@ -226,11 +239,11 @@ export class VikicadSettingTab extends PluginSettingTab {
 		for (const row of TOOL_ROWS) {
 			let statusEl: HTMLElement;
 			new Setting(containerEl)
-				.setName(`Chemin de ${row.name}`)
+				.setName(`Chemin de ${row.name}${row.optional ? " (facultatif)" : ""}`)
 				.setDesc(row.desc)
 				.addText((text) =>
 					text
-						.setPlaceholder(row.name)
+						.setPlaceholder(row.optional ? "facultatif — laisser vide" : row.name)
 						.setValue(this.plugin.settings[row.key])
 						.onChange(async (value) => {
 							this.plugin.settings[row.key] = value.trim();
@@ -243,6 +256,12 @@ export class VikicadSettingTab extends PluginSettingTab {
 						.setTooltip("Tester")
 						.onClick(async () => {
 							const path = this.plugin.settings[row.key];
+							if (row.optional && path.trim() === "") {
+								statusEl.setText("facultatif — non configuré");
+								statusEl.className = "vikicad-settings-status";
+								new Notice(`${row.name} : facultatif, non configuré`);
+								return;
+							}
 							const result =
 								row.probe === "python-script"
 									? await checkPythonScript(
@@ -257,6 +276,11 @@ export class VikicadSettingTab extends PluginSettingTab {
 						})
 				);
 			statusEl = containerEl.createDiv({ cls: "vikicad-settings-status" });
+			// Un outil facultatif non configuré n'est pas une erreur à l'écran :
+			// on l'annonce une fois, en gris, sans sonde.
+			if (row.optional && this.plugin.settings[row.key].trim() === "") {
+				statusEl.setText("facultatif — non configuré (le lecteur natif de vikiCAD lit les DWG)");
+			}
 		}
 
 		containerEl.createEl("h3", { text: "REGEN des courbes" });

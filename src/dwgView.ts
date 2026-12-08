@@ -9,9 +9,12 @@ import {
 	convertEagleToDxf,
 	convertVkdToDxf,
 	cacheKeyOf,
+	conversionKeyOfDxf,
 	dxfCacheLogicalId,
 	markConversionUnusable,
+	markConversionUnusableByKey,
 } from "./cliBridge";
+import { MAX_STREAM_BYTES } from "./dxfBudget";
 import { DxfVerdict } from "./dxfValidate";
 import { prepareDxfArtifact, PreparedMeta } from "./dxfPrepFile";
 import { collectViewableNeighbors, renderNeighborList } from "./neighbors";
@@ -46,7 +49,7 @@ const ANALYSIS_HARD_MS = 300_000;
  * ~16 s. 2 Go de DXF ≈ 1 min 40 de travail borné, fenêtre réactive ; au-delà,
  * c'est un export AutoCAD à découper, pas un plan.
  */
-const MAX_STREAM_BYTES = 2 * 1024 ** 3;
+/* Budget partagé avec la conversion (dxfBudget.ts) : un seul seuil. */
 /** Taille de tranche lue sur disque et poussée au worker. */
 const STREAM_CHUNK_BYTES = 4 << 20;
 /** Avance tolérée du fil principal sur le worker : borne la mémoire de la file. */
@@ -230,7 +233,7 @@ export class DwgView extends FileView {
 			}
 			if (token !== this.renderToken) return;
 		} else if (isDwg) {
-			this.showStatus("Conversion DWG → DXF (dwg2dxf, une seule fois)…", false);
+			this.showStatus("Conversion DWG → DXF (vikiCAD, une seule fois)…", false);
 			try {
 				const result = await convertDwgToDxf(this.plugin.toolPaths(), sourceAbsPath, this.plugin.getCacheDir(), {
 					force,
@@ -240,7 +243,7 @@ export class DwgView extends FileView {
 				if (token !== this.renderToken) return;
 				const err = e as ConversionError;
 				const fullLog = `${err.message}\n${err.log ?? ""}`;
-				if (err.kind === "unusable") {
+				if (err.kind === "unusable" || err.kind === "too-large") {
 					// Les deux convertisseurs ont rendu un code de succès avec un DXF
 					// inutilisable : la conversion est enterrée, on nomme la raison.
 					this.showConversionUnusable(file, err.message.replace(/^Conversion inutilisable\s*:\s*/, ""));
@@ -508,11 +511,13 @@ export class DwgView extends FileView {
 		panel.createEl("h3", { text: `${file.name} : DWG illisible` });
 		panel.createEl("p", {
 			text:
-				"Aucun des deux convertisseurs du poste n'a pu produire un DXF lisible depuis ce " +
+				"Aucune des voies du poste n'a pu produire un DXF lisible depuis ce " +
 				"DWG. Ce n'est pas une lenteur : le fichier est illisible en l'état. Signature " +
 				`mesurée : ${quoteSignature(technicalLog)}. Remèdes, dans l'ordre : réexporter le ` +
-				"dessin en DXF depuis AutoCAD et le poser à côté ; convertir avec un dwg2dxf plus " +
-				"récent (LibreDWG ≥ 0.15) ; re-télécharger l'original si le fichier vient du réseau.",
+				"dessin en DXF depuis AutoCAD et le poser à côté (ou ouvrir le .dxf voisin s'il " +
+				"existe) ; ouvrir le DWG dans vikiCAD, dont le lecteur natif ne passe pas par un " +
+				"DXF ; convertir avec un dwg2dxf plus récent (LibreDWG ≥ 0.15) ; re-télécharger " +
+				"l'original si le fichier vient du réseau.",
 		});
 
 		this.appendNeighbors(panel, file);
@@ -534,7 +539,7 @@ export class DwgView extends FileView {
 		const panel = container.createDiv({ cls: "vikicad-info-panel" });
 		// Un verdict « trop volumineux » rejoué depuis le cache doit garder son
 		// nom : c'est la même cause, pas une conversion ratée.
-		const tooLarge = reason.includes("budget de préparation");
+		const tooLarge = reason.includes("budget");
 		panel.createEl("h3", {
 			text: tooLarge ? `${file.name} : DXF trop volumineux` : `${file.name} : conversion inutilisable`,
 		});
@@ -551,10 +556,10 @@ export class DwgView extends FileView {
 		if (!tooLarge) {
 			panel.createEl("p", {
 				text:
-					"Remèdes, dans l'ordre : convertir le DWG avec un dwg2dxf plus récent " +
-					"(LibreDWG ≥ 0.15) ; vérifier le chemin de vikiCAD CLI dans les réglages du plugin " +
-					"(VikiCAD Viewer) pour que la voie de secours soit disponible ; ou réexporter en DXF " +
-					"depuis AutoCAD (DXF 2013 ou plus récent).",
+					"Remèdes, dans l'ordre : ouvrir le DWG dans vikiCAD, dont le lecteur natif ne " +
+					"passe pas par un DXF ; réexporter le dessin en DXF depuis AutoCAD (DXF 2013 ou " +
+					"plus récent) et le poser à côté ; convertir avec un dwg2dxf plus récent " +
+					"(LibreDWG ≥ 0.15).",
 			});
 		}
 		this.appendNeighbors(panel, file);
@@ -579,9 +584,12 @@ export class DwgView extends FileView {
 		ext: string
 	): void {
 		if (sourceAbsPath) {
-			markConversionUnusable(
+			// Le DXF produit porte sa clé dans son nom : le verdict atterrit sous
+			// l'entrée que la conversion relira, quelle que soit la voie qui l'a
+			// produit (natif, dwg2dxf, vkd, EAGLE).
+			markConversionUnusableByKey(
 				this.plugin.getCacheDir(),
-				dxfCacheLogicalId(sourceAbsPath, ext),
+				conversionKeyOfDxf(dxfPath),
 				sourceAbsPath,
 				`DXF de ${Math.round(dxfBytes / 1e6)} Mo : au-delà du budget de préparation`
 			);
@@ -635,9 +643,9 @@ export class DwgView extends FileView {
 		ext: string
 	): void {
 		if (sourceAbsPath) {
-			markConversionUnusable(
+			markConversionUnusableByKey(
 				this.plugin.getCacheDir(),
-				dxfCacheLogicalId(sourceAbsPath, ext),
+				conversionKeyOfDxf(dxfPath),
 				sourceAbsPath,
 				verdict.reason ?? "DXF inutilisable"
 			);
@@ -663,10 +671,11 @@ export class DwgView extends FileView {
 					: "Ce fichier DXF ne peut pas être analysé : " +
 					  `${verdict.reason ?? "structure invalide"}. ` +
 					  "Il n'a pas été donné au lecteur, qui boucle dessus et gèle la fenêtre. ") +
-				"Remèdes, dans l'ordre : convertir le DWG source avec un dwg2dxf plus récent " +
-				"(LibreDWG ≥ 0.15 ; 0.13.3 écrit des hachures invalides sur certains plans 2004+) ; " +
-				"ou réexporter le dessin en DXF depuis AutoCAD (DXF 2013 ou plus récent). " +
-				"Le dessin lui-même n'est pas forcément corrompu.",
+				"Remèdes, dans l'ordre : ouvrir le DWG source dans vikiCAD, dont le lecteur natif " +
+				"ne passe pas par un DXF ; réexporter le dessin en DXF depuis AutoCAD (DXF 2013 ou " +
+				"plus récent) ; convertir avec un dwg2dxf plus récent (LibreDWG ≥ 0.15 ; 0.13.3 " +
+				"écrit des hachures invalides sur certains plans 2004+). Le dessin lui-même n'est " +
+				"pas forcément corrompu.",
 		});
 
 		this.appendNeighbors(panel, file);
@@ -707,8 +716,8 @@ export class DwgView extends FileView {
 						`(${Math.round(ANALYSIS_IDLE_MS / 1000)} s sans progrès, ` +
 						`${Math.round(ANALYSIS_HARD_MS / 1000)} s au total) et a été coupée : la fenêtre ` +
 						"reste utilisable. C'est le signe d'un fichier incohérent (hachures ou courbes " +
-						"invalides) ; réexporte-le en DXF depuis AutoCAD, ou reconvertis-le avec un " +
-						"dwg2dxf plus récent.",
+						"invalides) ; réexporte-le en DXF depuis AutoCAD, ou ouvre le DWG dans vikiCAD " +
+						"(lecture native, sans DXF).",
 		});
 		this.appendNeighbors(panel, file);
 	}

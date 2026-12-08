@@ -7,6 +7,7 @@ await esbuild.build({
 		"src/dxfStream.ts",
 		"src/dxfText.ts",
 		"src/dxfValidate.ts",
+		"src/dwgRoute.ts",
 		"src/hatchBoundary.ts",
 		"src/dxfSceneStream.ts",
 		"tests/scene-equivalence.mjs",

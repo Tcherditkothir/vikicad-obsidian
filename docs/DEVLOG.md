@@ -3,6 +3,68 @@
 Antéchronologique : l'entrée la plus récente en tête. Chaque entrée dit ce qui est
 livré, pourquoi, et la preuve mesurée.
 
+## 2026-12-08 — L'aiguillage DWG vient de vikiCAD ; dwg2dxf devient facultatif (carte `t_d9cd5e9e`)
+
+**Le défaut.** Le plugin tenait sa propre idée de ce que vikiCAD sait lire (ordre figé
+dwg2dxf → vikiCAD, puis l'inverse) et traitait le réglage `dwg2dxf` comme **obligatoire** — chemin
+vide = ligne de réglages en erreur — alors que le lecteur natif de vikiCAD lit désormais tout le
+corpus. Deux tables de versions, deux réponses possibles pour un même fichier.
+
+**Livré.**
+
+1. **`src/dwgRoute.ts` — la décision est EMPRUNTÉE.** `askDwgRoute()` appelle
+   `vikicad-cli dwg-route` (verbe livré par vikiCAD DWG-C4), qui lit six octets et répond
+   `native | converter | refused`. `refused` arrête tout : aucun convertisseur n'est lancé, la cause
+   et le remède du produit deviennent le message du panneau. La partie décision (analyse de la
+   réponse, étiquettes de cache, ordre des voies) est un module pur, couvert par
+   `tests/dwgRoute.test.mjs` (5 cas).
+2. **L'ordre des voies est mesuré, pas deviné.** dwg2dxf reste **prioritaire pour l'affichage**
+   quand il est configuré : il expanse les blocs (le DXF des plans de 496/545 Mo pèse 2,4/2,7 Go et
+   porte 8,4 M entités de blocs) et garde les styles de cote, là où le lecteur natif **compte** les
+   entités possédées par un bloc sans les instancier (politique de palier P2) et où l'export DXF de
+   vikiCAD écrase les styles de cote (cotes 35× constatées par Lex sur
+   `Domaine_Bichonnerie_BelleMaison.dwg`). Le lecteur natif est la voie qui rend le plugin
+   **indépendant de LibreDWG** quand dwg2dxf n'est pas configuré.
+3. **`dwg2dxf` facultatif.** Chemin vide = état normal : la ligne s'intitule « Chemin de dwg2dxf
+   (facultatif) », la sonde répond « facultatif — non configuré (le lecteur natif de vikiCAD lit les
+   DWG) » sans la compter comme une erreur, et la conversion ne lance l'outil que s'il est configuré.
+   Le panneau d'introduction ne dit plus « .dwg converti une fois par dwg2dxf ».
+4. **Cache invalidé par producteur.** La clé porte désormais le producteur de la première voie
+   tentée (`dwg:dwg2dxf:<chemin>` / `dwg:vikicad:<chemin>`) : les entrées fabriquées par l'ancienne
+   voie (clé = chemin seul) ne sont plus jamais relues et sont supprimées au passage
+   (`dropLegacyDwgEntry`), et changer le réglage dwg2dxf change la clé — donc l'artefact est refait
+   au lieu d'être servi avec les défauts de l'autre producteur.
+5. **Budget partagé, refus avant préparation** (`src/dxfBudget.ts`). Un DXF au-delà de 2 Go est
+   refusé **avant** d'être préparé : préparer 2,4 Go de texte coûtait ~40 s et 2,4 Go de disque pour
+   un verdict déjà connu. Le verdict est **final** (`too-large`) : aucune autre voie n'est tentée
+   (elle rendrait un DXF plus gros ou moins complet, jamais mieux), il est enterré dans le cache, et
+   le panneau « DXF trop volumineux » garde ses remèdes.
+6. **Remèdes réordonnés** dans tous les panneaux d'échec : réexport DXF depuis AutoCAD / ouverture du
+   DWG dans vikiCAD (lecture native) d'abord, dwg2dxf plus récent ensuite — l'ordre du produit.
+
+**Preuve.** Bundle construit puis **déployé** dans
+`/mnt/ssd120/ConceptsVariables/.obsidian/plugins/vikicad-viewer` : `main.js` sha256
+`fdcf3d5e13631b382369dddb438a99148a7a7ed498cd86bdca28a69a7002adb6`, `dxf-worker.js`
+`3dcda405613f6eb697a85512929f83d0c4974f5b527158d216f745cba2c7e948`. Instance Obsidian **séparée**
+(profil `/tmp/obs-c4`, coffre de test monté avec les octets DÉPLOYÉS et des liens vers les trois DWG
+du coffre — le coffre vivant de Lex est ouvert, on n'y lance aucune instance) :
+
+- plugin **chargé** : vues enregistrées `dwg`/`dxf` → `vikicad-dwg-view`, `vkd` → `vikicad-vkd-view`,
+  `step`/`stp` → `vikicad-mesh3d-view` ; le bundle chargé contient bien le code neuf
+  (`dwg-route` et le garde-fou de budget présents dans les octets lus par `app.vault.adapter`) ;
+- `papineau -marie-anne.dwg` (8,5 Mo) — canevas **1,8 s**, 1 954 × 1 391, 36 calques ;
+- `info_index_carto_1000-1.dwg` (1,3 Mo) — canevas **0,4 s**, 64 calques ;
+- `Fond de plan montreal.dwg` (72 Mo) — canevas **17,2 s**, 27,5 s au total, 35 223 × 11 024,
+  57 calques, renderer 1 155 Mo de crête, plus grand trou du fil principal **208 ms** ;
+- `Fond de plan montreal Natacha.dwg` (496 Mo) → panneau **« DXF trop volumineux »** nommé :
+  « DXF de 2408 Mo, au-delà du budget de flux de 2 Go : il ne sera ni préparé ni analysé », verdict
+  enterré (réouverture instantanée) ; `Natacha - Update 1.dwg` (545 Mo) → même verdict à 2 673 Mo.
+
+Les deux plans de 496/545 Mo ne s'affichent donc pas dans Obsidian, et c'est **dit** : leur DXF
+(dwg2dxf 0.15) pèse plus que le budget de la fenêtre, et la voie native rendrait un dessin
+incomplet (blocs comptés, non instanciés) — le panneau renvoie à vikiCAD, qui les lit nativement en
+20,4 s / 821 Mo et 19,7 s / 887 Mo (mesuré côté vikiCAD).
+
 ## 2026-12-07 — Le plan de 75 Mo s'affiche : préparation et analyse par flux (carte `t_8481d3e3`)
 
 **Le mur, mesuré.** `DxfParser.parseSync` sur le DXF de 421 Mo du plan de Montréal
