@@ -3,6 +3,7 @@ import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { pathToFileURL } from "url";
+import { validateDxfText } from "./dxfValidate";
 
 export interface ConversionResult {
 	outputPath: string;
@@ -18,7 +19,18 @@ export interface PagedConversionResult {
 }
 
 export class ConversionError extends Error {
-	constructor(message: string, public readonly log: string) {
+	/**
+	 * `kind` distingue les échecs pour l'appelant :
+	 * - `"refused"`   : l'outil a refusé le fichier source (rc ≠ 0) ;
+	 * - `"unusable"`  : l'outil a rendu un code de succès mais son DXF est
+	 *   inutilisable (contrôle `validateDxfText`) — le fichier source n'est pas
+	 *   forcément corrompu, c'est la conversion qui l'est.
+	 */
+	constructor(
+		message: string,
+		public readonly log: string,
+		public readonly kind: "refused" | "unusable" | undefined = undefined
+	) {
 		super(message);
 	}
 }
@@ -31,7 +43,39 @@ interface FileStamp {
 
 interface CacheMeta {
 	files: FileStamp[];
+	/**
+	 * Version du format de cache ET des règles de contrôle. Un verdict rendu
+	 * par une version antérieure (autre `format`) est ignoré : les règles
+	 * changent, les verdicts anciens ne valent plus. À incrémenter dès qu'une
+	 * règle de `validateDxfText` change.
+	 */
+	format?: number;
+	/**
+	 * Le DXF a passé le contrôle `validateDxfText` AVANT d'entrer dans le
+	 * cache. Une entrée sans ce drapeau vient d'une version antérieure du
+	 * plugin : elle est ignorée et reconvertie, sinon un DXF empoisonné écrit
+	 * par une ancienne version resterait servi indéfiniment.
+	 */
+	validated?: boolean;
+	/**
+	 * Verdict « conversion inutilisable » : l'artefact a été supprimé et la
+	 * raison est retenue ici, pour que la réouverture réponde instantanément
+	 * au lieu de reconvertir un fichier qu'on sait illisible.
+	 */
+	invalid?: string;
+	/**
+	 * Horodatage du verdict `invalid`. Périmé au bout de `INVALID_TTL_MS` : un
+	 * échec de secours peut être transitoire (machine chargée, timeout de 120 s,
+	 * binaire momentanément absent), et un verdict définitif ne doit pas coller
+	 * au fichier pour toujours.
+	 */
+	invalidAt?: number;
 }
+
+/** Version courante du cache et du contrôle de lisibilité DXF. */
+const CACHE_FORMAT = 2;
+/** Durée de vie d'un verdict « inutilisable » : au-delà, la conversion est retentée. */
+const INVALID_TTL_MS = 15 * 60 * 1000;
 
 function execFileP(
 	cmd: string,
@@ -73,7 +117,13 @@ function metaPath(cacheDir: string, key: string): string {
 	return join(cacheDir, `${key}.meta.json`);
 }
 
-function cachedIfFresh(cacheDir: string, key: string, sources: string[], outExt: string): string | null {
+function cachedIfFresh(
+	cacheDir: string,
+	key: string,
+	sources: string[],
+	outExt: string,
+	requireValidated = false
+): string | null {
 	const outPath = join(cacheDir, `${key}.${outExt}`);
 	if (!existsSync(outPath)) return null;
 	let meta: CacheMeta;
@@ -82,6 +132,8 @@ function cachedIfFresh(cacheDir: string, key: string, sources: string[], outExt:
 	} catch {
 		return null;
 	}
+	if (requireValidated && meta.validated !== true) return null;
+	if (meta.format !== undefined && meta.format > CACHE_FORMAT) return null; // cache d'une version plus récente
 	if (!Array.isArray(meta.files) || meta.files.length !== sources.length) return null;
 	for (let i = 0; i < sources.length; i++) {
 		const m = meta.files[i];
@@ -97,8 +149,84 @@ function cachedIfFresh(cacheDir: string, key: string, sources: string[], outExt:
 	return outPath;
 }
 
-function writeMeta(cacheDir: string, key: string, sources: string[]): void {
-	writeFileSync(metaPath(cacheDir, key), JSON.stringify({ files: sources.map(stampOf) } satisfies CacheMeta));
+function writeMeta(cacheDir: string, key: string, sources: string[], validated = false): void {
+	writeFileSync(
+		metaPath(cacheDir, key),
+		JSON.stringify({
+			files: sources.map(stampOf),
+			format: CACHE_FORMAT,
+			...(validated ? { validated: true } : {}),
+		} satisfies CacheMeta)
+	);
+}
+
+/**
+ * Raison pour laquelle la conversion de cette source a été jugée inutilisable,
+ * si le verdict est encore à jour (même source, même mtime, même taille).
+ */
+export function cachedInvalidReason(cacheDir: string, logicalId: string, sourcePath: string): string | null {
+	let meta: CacheMeta;
+	try {
+		meta = JSON.parse(readFileSync(metaPath(cacheDir, cacheKey(logicalId)), "utf-8"));
+	} catch {
+		return null;
+	}
+	if (typeof meta.invalid !== "string" || meta.invalid === "") return null;
+	// Un verdict d'une AUTRE version des règles ne vaut plus (ni plus ancienne,
+	// ni plus récente) : il est ignoré, la conversion sera refaite et re-jugée.
+	if (meta.format !== CACHE_FORMAT) return null;
+	if (typeof meta.invalidAt !== "number" || Date.now() - meta.invalidAt > INVALID_TTL_MS) return null;
+	if (!Array.isArray(meta.files) || meta.files.length !== 1) return null;
+	const stamp = meta.files[0];
+	if (stamp.path !== sourcePath) return null;
+	try {
+		const now = stampOf(sourcePath);
+		if (now.mtimeMs !== stamp.mtimeMs || now.size !== stamp.size) return null;
+	} catch {
+		return null;
+	}
+	return meta.invalid;
+}
+
+/**
+ * Enterre une conversion inutilisable : supprime l'artefact du cache (il ne
+ * doit JAMAIS être redonné au parseur) et retient la raison. Sur un coffre
+ * synchronisé, cela rend aussi les dizaines de Mo au disque.
+ */
+export function markConversionUnusable(
+	cacheDir: string,
+	logicalId: string,
+	sourcePath: string,
+	reason: string
+): void {
+	const key = cacheKey(logicalId);
+	for (const ext of ["dxf", "vkd", "obj", "svg"]) {
+		rmSync(join(cacheDir, `${key}.${ext}`), { force: true });
+	}
+	try {
+		writeFileSync(
+			metaPath(cacheDir, key),
+			JSON.stringify({
+				files: [stampOf(sourcePath)],
+				format: CACHE_FORMAT,
+				invalid: reason,
+				invalidAt: Date.now(),
+			} satisfies CacheMeta)
+		);
+	} catch {
+		// disque plein ou source disparue : le cache restera simplement sans verdict
+	}
+}
+
+/**
+ * Identifiant logique du cache DXF selon la famille de la source — le même que
+ * celui employé par les fonctions de conversion (chaque famille a son préfixe,
+ * sinon l'export OBJ d'un même .vkd écraserait son DXF).
+ */
+export function dxfCacheLogicalId(sourcePath: string, ext: string): string {
+	if (ext === "vkd") return `vkd2dxf:${sourcePath}`;
+	if (ext === "brd" || ext === "sch" || ext === "lbr") return `eagle2dxf:${sourcePath}`;
+	return sourcePath;
 }
 
 function assertSvgContent(text: string, toolName: string, log: string): void {
@@ -106,6 +234,18 @@ function assertSvgContent(text: string, toolName: string, log: string): void {
 	if (!trimmed.startsWith("<?xml") && !trimmed.startsWith("<svg")) {
 		throw new ConversionError(`${toolName} n'a produit aucune sortie SVG valide`, log);
 	}
+}
+
+/**
+ * Contrôle d'un DXF produit par une conversion, AVANT de le cacher ou de
+ * l'afficher. Un DXF refusé est supprimé : il ne doit jamais entrer dans le
+ * cache, ni être donné au lecteur (qui boucle dessus et gèle Obsidian).
+ */
+function assertUsableDxf(dxfPath: string, label: string, log: string): void {
+	const verdict = validateDxfText(readFileSync(dxfPath, "utf-8"));
+	if (verdict.ok) return;
+	rmSync(dxfPath, { force: true });
+	throw new ConversionError(`${label} a produit un DXF inutilisable — ${verdict.reason}`, log, "unusable");
 }
 
 export interface ToolPaths {
@@ -162,15 +302,21 @@ export async function convertVkdToDxf(
 	mkdirSync(cacheDir, { recursive: true });
 	const key = cacheKey(`vkd2dxf:${sourcePath}`);
 
+	const unusable = cachedInvalidReason(cacheDir, `vkd2dxf:${sourcePath}`, sourcePath);
+	if (unusable && !opts.force) {
+		throw new ConversionError(`Conversion déjà jugée inutilisable — ${unusable}`, "");
+	}
+
 	if (!opts.force) {
-		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "dxf");
+		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "dxf", true);
 		if (cached) return { outputPath: cached, fromCache: true, log: "" };
 	}
 
 	const dxfPath = join(cacheDir, `${key}.dxf`);
 	const { stdout, stderr } = await execFileP(tools.vikicadCliPath, ["export", sourcePath, dxfPath]);
 	if (!existsSync(dxfPath)) throw new ConversionError("vikiCAD n'a pas produit de DXF", stdout + stderr);
-	writeMeta(cacheDir, key, [sourcePath]);
+	assertUsableDxf(dxfPath, "vikiCAD", stderr);
+	writeMeta(cacheDir, key, [sourcePath], true);
 	return { outputPath: dxfPath, fromCache: false, log: stderr };
 }
 
@@ -239,7 +385,7 @@ export async function convertEagleToDxf(
 	const key = cacheKey(`eagle2dxf:${sourcePath}`);
 
 	if (!opts.force) {
-		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "dxf");
+		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "dxf", true);
 		if (cached) return { outputPath: cached, fromCache: true, log: "" };
 	}
 
@@ -257,7 +403,8 @@ export async function convertEagleToDxf(
 		throw new ConversionError(jsonMsg ? jsonMsg[1] : ce.message, `${log}\n${ce.log ?? ""}`.trim());
 	}
 	if (!existsSync(dxfPath)) throw new ConversionError("vikiCAD n'a pas produit de DXF depuis le fichier EAGLE", log);
-	writeMeta(cacheDir, key, [sourcePath]);
+	assertUsableDxf(dxfPath, "vikiCAD (EAGLE)", log);
+	writeMeta(cacheDir, key, [sourcePath], true);
 	return { outputPath: dxfPath, fromCache: false, log };
 }
 
@@ -286,8 +433,14 @@ export async function convertDwgToDxf(
 	mkdirSync(cacheDir, { recursive: true });
 	const key = cacheKey(sourcePath);
 
+	// Verdict déjà rendu sur ce fichier : inutile de reconvertir, on le dit.
+	const unusable = cachedInvalidReason(cacheDir, sourcePath, sourcePath);
+	if (unusable && !opts.force) {
+		throw new ConversionError(`Conversion inutilisable : ${unusable}`, "", "unusable");
+	}
+
 	if (!opts.force) {
-		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "dxf");
+		const cached = cachedIfFresh(cacheDir, key, [sourcePath], "dxf", true);
 		if (cached) return { outputPath: cached, fromCache: true, log: "" };
 	}
 
@@ -295,7 +448,8 @@ export async function convertDwgToDxf(
 	try {
 		const { stdout, stderr } = await execFileP(tools.dwg2dxfPath, ["-o", dxfPath, sourcePath]);
 		if (!existsSync(dxfPath)) throw new ConversionError("dwg2dxf n'a pas produit de DXF", stdout + stderr);
-		writeMeta(cacheDir, key, [sourcePath]);
+		assertUsableDxf(dxfPath, "dwg2dxf", stderr);
+		writeMeta(cacheDir, key, [sourcePath], true);
 		return { outputPath: dxfPath, fromCache: false, log: stderr };
 	} catch (primaryErr) {
 		const pe = primaryErr as ConversionError;
@@ -307,10 +461,35 @@ export async function convertDwgToDxf(
 			const exportRes = await execFileP(tools.vikicadCliPath, ["export", vkdPath, dxfPath]);
 			log += exportRes.stdout + exportRes.stderr;
 			if (!existsSync(dxfPath)) throw new ConversionError("vikiCAD n'a pas produit de DXF", log);
-			writeMeta(cacheDir, key, [sourcePath]);
+			assertUsableDxf(dxfPath, "vikiCAD", log);
+			writeMeta(cacheDir, key, [sourcePath], true);
+			// Le .vkd intermédiaire (35 Mo sur un plan de bâtiment) n'est pas
+			// l'artefact du cache : le DXF l'est. On le supprime, avec son
+			// journal SQLite, pour ne pas gonfler un coffre synchronisé.
+			for (const leftover of [`${vkdPath}`, `${vkdPath}-shm`, `${vkdPath}-wal`]) {
+				rmSync(leftover, { force: true });
+			}
 			return { outputPath: dxfPath, fromCache: false, log: `[dwg2dxf a échoué, converti par vikiCAD]\n${log}` };
 		} catch (fallbackErr) {
 			const fe = fallbackErr as ConversionError;
+			if (fe.kind === "unusable") {
+				// Les deux voies ont rendu un code de succès avec un DXF inutilisable :
+				// on enterre la conversion pour que la réouverture réponde tout de suite.
+				markConversionUnusable(cacheDir, sourcePath, sourcePath, fe.message);
+				throw new ConversionError(`Conversion inutilisable : ${fe.message}`, fe.log, "unusable");
+			}
+			if (pe.kind === "unusable") {
+				// La voie principale a écrit un DXF inutilisable et la voie de secours
+				// n'a pas abouti (elle peut coûter des minutes) : on retient le verdict
+				// pour que la réouverture réponde immédiatement au lieu de refaire
+				// cette double tentative.
+				markConversionUnusable(
+					cacheDir,
+					sourcePath,
+					sourcePath,
+					`${pe.message} ; secours vikiCAD : ${fe.message}`
+				);
+			}
 			throw new ConversionError(
 				`Aucune des deux voies n'a pu lire ce DWG.\n— dwg2dxf : ${pe.message}\n— vikiCAD : ${fe.message}`,
 				`${pe.log ?? ""}\n---\n${fe.log ?? ""}`.trim()
