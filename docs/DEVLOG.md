@@ -3,6 +3,80 @@
 Antéchronologique : l'entrée la plus récente en tête. Chaque entrée dit ce qui est
 livré, pourquoi, et la preuve mesurée.
 
+## 2026-12-07 — Le plan de 75 Mo s'affiche : préparation et analyse par flux (carte `t_8481d3e3`)
+
+**Le mur, mesuré.** `DxfParser.parseSync` sur le DXF de 421 Mo du plan de Montréal
+coûte **9,4 s et 4,5 Go de tas** (51,7 M chaînes de ligne + 1,65 M objets
+d'entité retenus), alors que la construction de scène qui suit ne demande que
+**2,95 s et 71 Mo de tampons**. Tout le coût était donc dans le « tout d'un
+coup » : ni la tessellation, ni la conversion, ni le disque. Le fichier :
+1 217 841 LINE, 203 448 TEXT, 119 863 LWPOLYLINE (1,67 M sommets), 66 252 ARC,
+26 227 CIRCLE, 17 792 ELLIPSE, 3 548 POINT, 5 blocs, 0 INSERT, 57 calques,
+**0 valeur coupée**, 0 tabulation — mais 51,7 M lignes en CRLF.
+
+**Deux machines, un seul passage sur les octets.**
+
+1. `src/dxfStream.ts` — `DxfStreamMachine` refait exactement
+   `completeDxfEnding` + `prepareDxfText` + `stripHatchBoundaryRefs` sur des
+   tranches de 4 Mo (recollage des valeurs coupées, tabulations, casse des styles
+   de cote, purge 97/330 des HATCH, complément du groupe EOF) et compte au
+   passage les mêmes mesures que `validateDxfText`. `DxfEntityChunker` découpe
+   ensuite en paquets d'entités complètes (jamais au milieu d'une POLYLINE ni
+   d'un INSERT), ~1 Mo chacun.
+2. `src/dxfSceneStream.ts` — `buildSceneStreamed` fait dans le worker les trois
+   phases de `DxfScene.Build` (en-tête+tables+blocs, définitions de blocs avec
+   mise à plat décidée par l'usage compté pendant la préparation, puis entités
+   une par une, oubliées dès qu'elles sont décomposées). Seule concession : la
+   classe interne `Block` n'étant pas exportée par dxf-viewer 1.0.48, elle est
+   récupérée par une scène sonde vide (erreur nommée si la bibliothèque change).
+
+**Équivalence, pas approximation.** Le texte préparé en flux a le **même
+sha256** que l'ancien `prepareDxfText` d'un bloc sur le plan (2bf1c229…,
+369 112 376 caractères), et la scène produite a **le même hash de tampons**
+(sommets + indices + transformations + lots + calques + bornes) que
+`DxfScene.Build` sur quatre fichiers réels, dont le plan : 337 lots, 55 Mo de
+sommets, 16,5 Mo d'indices, 57 calques. Chaîne complète hors Obsidian : 469 Mo
+de RSS de crête pour préparer puis analyser les 421 Mo (contre 4,5 Go pour le
+seul parse d'avant).
+
+**Preuve dans une instance séparée** (coffre de test, Obsidian 1.15.1,
+Xvfb + CDP, `main.js` sha256 `f64ae629…`, `dxf-worker.js` `3dcda405…`) :
+
+| Cas | Avant | Après |
+|---|---|---|
+| `Fond de plan montreal.dwg` (75 Mo → DXF 421 Mo) | panneau « trop volumineux », refusé | **affiché** : 35 223 × 11 024, 57 calques, 2 blocs — froid : canevas 19,9 s, plan en ~30 s, **trou max 358 ms**, **RSS 1 157 Mo** ; chaud : 11,2 s, trou max 256 ms, 1 169 Mo |
+| DXF 0.13.3 de TEMPLATE (22 hachures invalides) | gel, CDP muet | panneau « DXF illisible » en **723 ms**, 431 Mo |
+| `TEMPLATE COMPLET YVES REV.6.dwg` | canevas 3,4 s | canevas **1,66 s**, 38 118 × 16 750, 40 calques, 870 blocs |
+| `A-30 ET RTE 116.dwg` | canevas 2,7 s | canevas **1,53 s**, 587 159 × 10 079 440, 77 calques, 530 blocs |
+| `info_index_carto_1000.dxf` (5,3 Mo) | canevas 223 ms | canevas **202 ms**, 64 calques |
+
+REGEN (recentrage de la précision float32) passe désormais par l'option
+`streamOrigin` au lieu de réécrire le texte : origine déplacée de
+(269 574, 5 029 681) à (267 147, 5 029 478), 12,9 s, trou max 262 ms.
+
+**Le cache sort du coffre (décision produit).** Un plan de 75 Mo laisse 421 Mo de
+DXF **et** 369 Mo de DXF préparé : les loger dans un coffre synchronisé (Syncthing)
+et plein à 93 % n'a aucun sens pour un artefact régénérable. `getCacheDir()`
+pointe donc sur `~/.cache/vikicad-viewer` (surchargeable par
+`VIKICAD_VIEWER_CACHE_DIR`), avec un budget de 4 Go et éviction des plus anciens,
+et `onload` vide l'ancien `cache/` du coffre — uniquement les noms que le plugin
+écrit lui-même (`<16 hex>.<dxf|vkd|obj|svg|prep>` et leurs `.json`) : mesuré,
+3 Mo retirés et un fichier étranger laissé intact. Si Lex préfère un autre
+emplacement (autre disque), c'est la variable d'environnement, pas le code.
+
+**Outils de mesure livrés avec le correctif** (il doit être rejouable) :
+`npm test` (9 cas : équivalence octet pour octet sur cas limites + corpus réel +
+empreinte épinglée du plan), `npm run test:scene` (équivalence de scène sur un ou
+plusieurs DXF), `tests/proof/proof.py` (preuve CDP : coffre de test, mesures de
+délai, de trous et de RSS), `tests/stream-measure.mjs` (temps, débit et RSS de la
+chaîne en flux hors Obsidian).
+
+**Ce qui reste nommé.** Le premier affichage d'un plan de cette taille coûte
+~30 s (10 s de conversion, 8 s de préparation, 11 s d'analyse) ; le trou maximal
+(~360 ms) vient des tranches de 4 Mo préparées sur le fil principal. Le DXF
+converti (421 Mo) et son préparé (369 Mo) restent sur disque jusqu'à éviction du
+budget. Un DXF de plus de 2 Go est refusé avec le chiffre, avant lecture.
+
 ## 2026-12-07 — Un DXF que le lecteur ne peut pas analyser ne fige plus Obsidian (carte `t_e1b70394`)
 
 **Le gel, reproduit et daté.** Ouvrir le DXF que LibreDWG 0.13.3 écrit pour

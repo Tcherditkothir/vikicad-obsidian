@@ -84,8 +84,15 @@ Visio/métafichiers, et `vikicad-cli` pour les STEP.
   faux triangles hachurés. Le plugin les corrige lui-même (`src/hatchBoundary.ts`) :
   purge des références au chargement et ré-enchaînement eulérien des arêtes,
   seulement quand la boucle est réellement brouillée.
-- Les conversions sont mises en cache dans `cache/` (invalidé sur la date et la
-  taille du fichier source).
+- Les conversions et les DXF préparés sont mis en cache **hors du coffre**, dans
+  `~/.cache/vikicad-viewer` (surchargeable par `VIKICAD_VIEWER_CACHE_DIR`),
+  invalidés sur la date et la taille de la source, avec un budget de 4 Go et
+  éviction des plus anciens. Un plan de 75 Mo y laisse 421 Mo de DXF et 369 Mo de
+  DXF préparé : rien de tout cela n'a sa place dans un coffre synchronisé.
+- Les DXF sont lus et analysés **par flux** (tranches de 4 Mo, analyse entité par
+  entité dans un worker) : un plan de 75 Mo s'affiche sans jamais matérialiser
+  420 Mo de texte, la fenêtre restant réactive (trou maximal mesuré 358 ms, RSS
+  du renderer 1,2 Go).
 - Un DWG endommagé est signalé comme tel, avec la liste des équivalents
   affichables du même dossier.
 

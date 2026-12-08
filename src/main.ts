@@ -1,5 +1,6 @@
 import { FileSystemAdapter, Notice, Plugin, WorkspaceLeaf } from "obsidian";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "fs";
+import { homedir } from "os";
 import { join } from "path";
 import { GERBER_EXTENSIONS, PROTEL_GERBER_EXTENSIONS, ToolPaths } from "./cliBridge";
 import { installHatchBoundaryFix } from "./hatchBoundary";
@@ -22,6 +23,9 @@ export default class VikicadViewerPlugin extends Plugin {
 		// Frontières de HATCH ré-enchaînées AVANT toute vue DWG/DXF (voir
 		// hatchBoundary.ts : les arêtes en vrac inondaient des triangles).
 		installHatchBoundaryFix();
+
+		// Le cache a quitté le coffre synchronisé : on rend l'espace de l'ancien.
+		this.migrateLegacyCache();
 
 		this.registerView(VIEW_TYPE_MESH3D, (leaf: WorkspaceLeaf) => new Mesh3dView(leaf, this));
 		this.registerView(VIEW_TYPE_DWG, (leaf: WorkspaceLeaf) => new DwgView(leaf, this));
@@ -100,10 +104,50 @@ export default class VikicadViewerPlugin extends Plugin {
 		return join(this.getVaultBasePath(), this.manifest.dir ?? "");
 	}
 
+	/**
+	 * Cache des artefacts convertis (DXF, VKD, OBJ, SVG) et des DXF préparés.
+	 *
+	 * HORS du coffre : le plan de 75 Mo de Lex donne 421 Mo de DXF et 369 Mo de
+	 * DXF préparé, et le coffre est synchronisé (Syncthing) et plein à 93 % —
+	 * un artefact régénérable n'a rien à y faire. `~/.cache` est l'emplacement
+	 * prévu par la convention XDG pour ce genre de fichier ; la variable
+	 * VIKICAD_VIEWER_CACHE_DIR permet de le déplacer (autre disque).
+	 */
 	getCacheDir(): string {
-		const dir = join(this.getPluginDir(), "cache");
+		const dir = process.env.VIKICAD_VIEWER_CACHE_DIR || join(homedir(), ".cache", "vikicad-viewer");
 		mkdirSync(dir, { recursive: true });
 		return dir;
+	}
+
+	/**
+	 * Vide l'ancien cache logé DANS le coffre (versions ≤ 2026-12-07) et rend
+	 * l'espace : ces fichiers sont régénérables, et leur nom est entièrement
+	 * déterminé par le plugin (`<16 hex>.<ext>` ou `<16 hex>.meta.json`). On ne
+	 * touche à rien d'autre.
+	 */
+	private migrateLegacyCache(): void {
+		const legacy = join(this.getPluginDir(), "cache");
+		if (!existsSync(legacy)) return;
+		let freed = 0;
+		let removed = 0;
+		for (const entry of readdirSync(legacy)) {
+			if (!/^[0-9a-f]{16}\.(dxf|vkd|obj|svg|prep)$/.test(entry) && !/^[0-9a-f]{16}\.(meta|prep)\.json$/.test(entry)) {
+				continue;
+			}
+			const path = join(legacy, entry);
+			try {
+				freed += statSync(path).size;
+				rmSync(path, { force: true });
+				removed++;
+			} catch {
+				// fichier verrouillé ou déjà parti : sans conséquence
+			}
+		}
+		if (removed > 0) {
+			console.log(
+				`VikiCAD Viewer : cache du coffre migré hors du coffre synchro (${removed} fichier(s), ${(freed / 1e6).toFixed(0)} Mo rendus)`
+			);
+		}
 	}
 
 	/** Police TTF embarquée pour les textes DXF (null si absente). */

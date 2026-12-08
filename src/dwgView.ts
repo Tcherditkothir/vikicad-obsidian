@@ -1,5 +1,5 @@
 import { FileSystemAdapter, FileView, Notice, TFile, WorkspaceLeaf } from "obsidian";
-import { readFileSync, statSync } from "fs";
+import { createReadStream, readFileSync, statSync } from "fs";
 import * as THREE from "three";
 import { DxfViewer } from "dxf-viewer";
 import type VikicadViewerPlugin from "./main";
@@ -8,14 +8,14 @@ import {
 	convertDwgToDxf,
 	convertEagleToDxf,
 	convertVkdToDxf,
+	cacheKeyOf,
 	dxfCacheLogicalId,
 	markConversionUnusable,
 } from "./cliBridge";
-import { validateDxfText, DxfVerdict } from "./dxfValidate";
-import { completeDxfEnding, prepareDxfText } from "./dxfText";
-import { stripHatchBoundaryRefs } from "./hatchBoundary";
+import { DxfVerdict } from "./dxfValidate";
+import { prepareDxfArtifact, PreparedMeta } from "./dxfPrepFile";
 import { collectViewableNeighbors, renderNeighborList } from "./neighbors";
-import { needsReorigin, withOriginHint } from "./dxfOrigin";
+import { needsReorigin } from "./dxfOrigin";
 import { detectRenderProfile, SOFTWARE_HINT } from "./renderMode";
 import {
 	AUTO_REGEN_COST_BUDGET_MS,
@@ -39,15 +39,18 @@ export const VIEW_TYPE_DWG = "vikicad-dwg-view";
  */
 const ANALYSIS_IDLE_MS = 45_000;
 const ANALYSIS_HARD_MS = 300_000;
-/** Sans worker disponible, au-delà de cette taille on n'analyse pas sur le fil UI. */
-const MAX_MAIN_THREAD_BYTES = 8 * 1024 * 1024;
 /**
- * Au-delà de cette taille de DXF, la PRÉPARATION du texte (deux passes) coûte
- * plus que ce qu'une fenêtre peut encaisser sans paraître figée : voir le
- * commentaire de `render()`. 96 Mo ≈ 6 s et ~1,5 Go de tas ; le plus gros
- * fichier réellement affiché sans incident mesure 47 Mo (3,3 s jusqu'au canevas).
+ * Budget de flux. La mémoire ne dépend plus de la taille du fichier (tout est lu
+ * et analysé par tranches), c'est le TEMPS qui fixe la limite : mesuré sur le
+ * plan de 75 Mo de Lex, 421 Mo de DXF se préparent en ~7 s puis s'analysent en
+ * ~16 s. 2 Go de DXF ≈ 1 min 40 de travail borné, fenêtre réactive ; au-delà,
+ * c'est un export AutoCAD à découper, pas un plan.
  */
-const MAX_PREPARE_BYTES = 96 * 1024 * 1024;
+const MAX_STREAM_BYTES = 2 * 1024 ** 3;
+/** Taille de tranche lue sur disque et poussée au worker. */
+const STREAM_CHUNK_BYTES = 4 << 20;
+/** Avance tolérée du fil principal sur le worker : borne la mémoire de la file. */
+const STREAM_WINDOW_BYTES = 24 << 20;
 /** Panneau d'échec borné : un dossier de 911 entrées ne doit rien coûter. */
 const NEIGHBOR_LIMIT = 40;
 const LOG_HEAD = 2_000;
@@ -55,6 +58,12 @@ const LOG_TAIL = 6_000;
 
 /** Issue d'un chargement sous chien de garde. */
 type LoadOutcome = "ok" | "timeout" | "no-worker";
+
+/** Taille lisible en Mo, pour les panneaux et la progression. */
+function fmtMo(value: number): string {
+	const mo = value / 1e6;
+	return mo >= 10 ? String(Math.round(mo)) : mo.toFixed(1);
+}
 
 interface Bounds {
 	minX: number;
@@ -96,6 +105,8 @@ export class DwgView extends FileView {
 	private workerUrl: string | null = null;
 	/** Worker en cours d'analyse (terminé par le chien de garde si besoin). */
 	private worker: Worker | null = null;
+	/** Réveil de la pompe à tranches (arrêt propre au démontage). */
+	private pumpStop: (() => void) | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: VikicadViewerPlugin) {
 		super(leaf);
@@ -129,6 +140,8 @@ export class DwgView extends FileView {
 
 	private teardown(): void {
 		this.renderToken++;
+		this.pumpStop?.();
+		this.pumpStop = null;
 		this.worker?.terminate();
 		this.worker = null;
 		if (this.viewer) {
@@ -245,50 +258,57 @@ export class DwgView extends FileView {
 			if (token !== this.renderToken) return;
 		}
 
-		let rawDxf: string;
-		let fontData: ArrayBuffer | null = null;
-		// Budget de préparation — mesuré, pas deviné. Les deux passes de texte
-		// (`prepareDxfText`, `stripHatchBoundaryRefs`) coûtent ~65 ms et ~15 Mo de
-		// tas par Mo de DXF : sur le plan de 75 Mo du coffre de Lex, LibreDWG 0.15
-		// écrit un DXF de **420 801 629 caractères / 25,8 M d'enregistrements**,
-		// dont la préparation prend **27 s et 6,5 Go** (mesuré hors Obsidian). Sur
-		// le fil du renderer, cela ne rend pas la fenêtre « lente », cela la fige
-		// et la fait tomber en OOM. Au-delà de ce budget, on refuse AVANT de lire :
-		// le message est immédiat et la fenêtre reste utilisable.
+		// ---- Préparation en flux + contrôle de lisibilité ----
+		// Le DXF n'est JAMAIS lu d'un bloc : `prepareDxfArtifact` consomme des
+		// tranches de 4 Mo (`DxfStreamMachine`), écrit l'artefact préparé dans le
+		// cache, et c'est seulement à la fin du flux que le verdict de lisibilité
+		// est rendu — donc AVANT l'analyse, ce qui garde le refus éclair d'un DXF
+		// empoisonné (299 ms mesuré) au lieu d'un gel.
 		const dxfBytes = statSync(dxfPath).size;
-		if (dxfBytes > MAX_PREPARE_BYTES) {
+		if (dxfBytes > MAX_STREAM_BYTES) {
 			const converted = isDwg || isVkd || isEagle;
 			this.showTooLarge(file, dxfBytes, dxfPath, converted ? sourceAbsPath : null, ext);
 			return;
 		}
+		this.showStatus(`Préparation du DXF (${fmtMo(dxfBytes)} Mo)…`, false);
+		const prepStatus = this.contentEl.querySelector(".vikicad-status div") as HTMLElement | null;
+		let artifact: Awaited<ReturnType<typeof prepareDxfArtifact>>;
 		try {
-			rawDxf = readFileSync(dxfPath, "utf-8");
+			artifact = await prepareDxfArtifact(dxfPath, this.plugin.getCacheDir(), cacheKeyOf(dxfPath), {
+				force,
+				onProgress: (chars, bytes, total) => {
+					if (token !== this.renderToken || !prepStatus) return;
+					const pct = total > 0 ? Math.round((bytes / total) * 100) : 0;
+					prepStatus.setText(`Préparation du DXF (${fmtMo(dxfBytes)} Mo) — ${pct} % · ${fmtMo(chars)} Mo préparés`);
+				},
+			});
+		} catch (e) {
+			if (token !== this.renderToken) return;
+			this.showStatus("Échec de lecture du fichier DXF.", true, String(e));
+			return;
+		}
+		if (token !== this.renderToken) return;
+		if (!artifact.meta.verdict.ok) {
+			// LibreDWG peut rendre un code de succès en ayant écrit un DXF que
+			// dxf-viewer ne peut pas analyser (il boucle à 100 % de CPU et gèle
+			// Obsidian) : le fichier est refusé ici, et retiré du cache.
+			const converted = isDwg || isVkd || isEagle;
+			this.showUnusableDxf(file, artifact.meta.verdict, dxfPath, converted ? sourceAbsPath : null, ext);
+			return;
+		}
+		const preparedPath = artifact.preparedPath;
+		const preparedBytes = statSync(preparedPath).size;
+
+		let fontData: ArrayBuffer | null = null;
+		try {
 			const fontPath = this.plugin.dejaVuFontPath();
 			if (fontPath) {
 				const buf = readFileSync(fontPath);
 				fontData = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
 			}
 		} catch (e) {
-			this.showStatus("Échec de lecture du fichier DXF.", true, String(e));
-			return;
+			console.error("VikiCAD Viewer : police TTF indisponible", e);
 		}
-
-		// Contrôle de lisibilité AVANT toute analyse : LibreDWG peut rendre un code
-		// de succès en ayant écrit un DXF que dxf-viewer ne peut pas analyser (il
-		// boucle alors à 100 % de CPU et gèle Obsidian). Le fichier fautif est
-		// retiré du cache au passage, pour ne jamais être resservi.
-		const verdict = validateDxfText(rawDxf);
-		if (!verdict.ok) {
-			if (token !== this.renderToken) return;
-			const converted = isDwg || isVkd || isEagle;
-			this.showUnusableDxf(file, verdict, dxfPath, converted ? sourceAbsPath : null, ext);
-			return;
-		}
-
-		// Complément du groupe EOF (LibreDWG ne l'écrit pas), recollage des
-		// continuations PUIS purge des références 97/330 des HATCH (l'ordre
-		// compte : la purge suppose l'alternance code/valeur).
-		const dxfText = stripHatchBoundaryRefs(prepareDxfText(completeDxfEnding(rawDxf)));
 
 		const container = this.contentEl;
 		container.empty();
@@ -332,14 +352,12 @@ export class DwgView extends FileView {
 		(viewer as unknown as { renderer: THREE.WebGLRenderer }).renderer.setPixelRatio(profile.pixelRatio);
 		this.viewer = viewer;
 
-		// Texte gardé en mémoire : un REGEN recharge d'ici, sans relire le disque.
-		let dxfBlobUrl = this.blobUrl(dxfText);
 		const fontUrls = fontData ? [this.blobUrl(fontData)] : null;
 
 		this.showStatusOverlay(host, "Lecture du DXF…");
 		let outcome: LoadOutcome;
 		try {
-			outcome = await this.loadWithWatchdog(viewer, host, dxfBlobUrl, fontUrls, dxfText.length);
+			outcome = await this.loadStreamed(viewer, host, preparedPath, preparedBytes, fontUrls, artifact.meta.blockUse, null);
 		} catch (e) {
 			if (token !== this.renderToken) return;
 			this.showStatus("dxf-viewer n'a pas pu lire ce fichier.", true, String(e));
@@ -350,7 +368,7 @@ export class DwgView extends FileView {
 		}
 		if (outcome !== "ok") {
 			this.teardown();
-			this.showAbortedAnalysis(file, outcome, dxfText.length);
+			this.showAbortedAnalysis(file, outcome, preparedBytes);
 			return;
 		}
 		this.clearStatusOverlay(host);
@@ -394,22 +412,25 @@ export class DwgView extends FileView {
 			};
 			try {
 				// Recentre la précision du float32 sur ce qui est regardé : sans ça, un
-				// texte minuscule loin de l'origine se dessine en gros pixels.
-				URL.revokeObjectURL(dxfBlobUrl);
-				dxfBlobUrl = this.blobUrl(withOriginHint(dxfText, worldCenter.x, worldCenter.y));
+				// texte minuscule loin de l'origine se dessine en gros pixels. Le
+				// worker pose l'origine AVANT le premier sommet (option streamOrigin),
+				// exactement ce que faisait l'entité technique insérée en tête de
+				// ENTITIES — mais sans réécrire 369 Mo de texte.
 				// Load() ignore les options passées en argument : il relit viewer.options.
-				(viewer as unknown as { options: Record<string, unknown> }).options.sceneOptions =
-					sceneOptionsFor(angleDeg, profile.curveSubdivision);
-				const regenOutcome = await this.loadWithWatchdog(
+				const viewerOptions = (viewer as unknown as { options: Record<string, unknown> }).options;
+				viewerOptions.sceneOptions = sceneOptionsFor(angleDeg, profile.curveSubdivision);
+				const regenOutcome = await this.loadStreamed(
 					viewer,
 					host,
-					dxfBlobUrl,
+					preparedPath,
+					preparedBytes,
 					fontUrls,
-					dxfText.length
+					artifact.meta.blockUse,
+					worldCenter
 				);
 				if (regenOutcome !== "ok") {
 					this.teardown();
-					this.showAbortedAnalysis(file, regenOutcome, dxfText.length);
+					this.showAbortedAnalysis(file, regenOutcome, preparedBytes);
 					return;
 				}
 				if (token !== this.renderToken) return;
@@ -571,14 +592,14 @@ export class DwgView extends FileView {
 		container.addClass("vikicad-view-container");
 		const panel = container.createDiv({ cls: "vikicad-info-panel" });
 		const mb = Math.round(dxfBytes / 1e6);
-		const limit = Math.round(MAX_PREPARE_BYTES / 1e6);
-		panel.createEl("h3", { text: `${file.name} : DXF trop volumineux` });
+		const limit = Math.round(MAX_STREAM_BYTES / 1e9);
+		panel.createEl("h3", { text: `${file.name} : DXF hors budget de flux` });
 		panel.createEl("p", {
 			text:
-				`Ce dessin donne un DXF de ${mb} Mo, au-delà de ce que le lecteur prépare sans ` +
-				`figer la fenêtre (budget ${limit} Mo). Ce n'est ni une corruption ni une lenteur : ` +
-				"le fichier n'a pas été analysé, et Obsidian reste utilisable. Le DXF converti a été " +
-				"retiré du cache pour ne pas gonfler le coffre.",
+				`Ce dessin donne un DXF de ${mb} Mo, au-delà du budget de lecture en flux du plugin ` +
+				`(${limit} Go). Ce n'est ni une corruption ni une lenteur : le fichier n'a pas été lu, ` +
+				"et Obsidian reste utilisable. Le DXF converti a été retiré du cache pour ne pas " +
+				"gonfler le disque.",
 		});
 		panel.createEl("p", {
 			text:
@@ -593,8 +614,8 @@ export class DwgView extends FileView {
 		details.createEl("pre", {
 			text: capLog(
 				`DXF : ${dxfPath}\n` +
-					`taille : ${dxfBytes} octets (budget ${MAX_PREPARE_BYTES})\n` +
-					`mesure : préparation ≈ 65 ms et ≈ 15 Mo de tas par Mo de DXF`
+					`taille : ${dxfBytes} octets (budget ${MAX_STREAM_BYTES})\n` +
+					`mesure : préparation en flux ≈ 60 Mo/s, analyse ≈ 25 Mo/s, mémoire bornée par tranche`
 			),
 		});
 	}
@@ -707,65 +728,128 @@ export class DwgView extends FileView {
 	}
 
 	/**
-	 * Charge le DXF dans un worker d'analyse (parse + tessellation hors du fil
-	 * du renderer) sous chien de garde. Voir ANALYSIS_IDLE_MS.
+	 * Charge le DXF PRÉPARÉ dans le worker d'analyse, en flux.
+	 *
+	 * Le fil principal ne fait que lire des tranches de 4 Mo et les pousser ; c'est
+	 * le worker qui prépare la scène (`buildSceneStreamed`). Une fenêtre de 24 Mo
+	 * borne la mémoire : le worker signale les octets consommés (messages
+	 * `PROGRESS`), le fil principal attend qu'il ait rattrapé avant d'envoyer la
+	 * tranche suivante. Sans cette contre-pression, les 369 Mo du plan de Montréal
+	 * s'empileraient dans la file de messages du worker.
+	 *
+	 * `origin` : origine imposée par le REGEN, posée par le worker avant le
+	 * premier sommet (précision float32).
 	 */
-	private async loadWithWatchdog(
+	private async loadStreamed(
 		viewer: DxfViewer,
 		host: HTMLElement,
-		url: string,
+		preparedPath: string,
+		preparedBytes: number,
 		fonts: string[] | null,
-		textBytes: number
+		blockUse: Record<string, number>,
+		origin: { x: number; y: number } | null
 	): Promise<LoadOutcome> {
 		const makeWorker = this.workerFactory();
-		if (!makeWorker && textBytes > MAX_MAIN_THREAD_BYTES) return "no-worker";
+		if (!makeWorker) return "no-worker";
+		const worker = makeWorker();
+		this.worker = worker;
 
+		const options = (viewer as unknown as { options: Record<string, unknown> }).options;
+		options.streamTotal = preparedBytes;
+		options.streamOrigin = origin ?? null;
+		options.streamBlockUse = blockUse;
+
+		let consumed = 0;
+		let wake: (() => void) | null = null;
+		let stopped = false;
 		const startedAt = Date.now();
 		let lastProgress = startedAt;
-		let stopped = false;
 		let settleAbort: (() => void) | null = null;
 
+		const wakePump = () => {
+			const waiter = wake;
+			wake = null;
+			waiter?.();
+		};
 		const stop = () => {
 			if (stopped) return;
 			stopped = true;
 			this.worker?.terminate();
 			this.worker = null;
+			wakePump();
 			settleAbort?.();
 		};
+		this.pumpStop = stop;
+
+		const aborted = new Promise<LoadOutcome>((resolve) => {
+			settleAbort = () => resolve("timeout");
+		});
 		const watchdog = window.setInterval(() => {
 			const now = Date.now();
 			if (now - lastProgress > ANALYSIS_IDLE_MS || now - startedAt > ANALYSIS_HARD_MS) stop();
 		}, 1000);
 
-		const aborted = new Promise<LoadOutcome>((resolve) => {
-			settleAbort = () => resolve("timeout");
-		});
-		const progressCbk = (phase: string, size: number, totalSize: number | null) => {
+		const progressCbk = (phase: string, size: number, _totalSize: number | null) => {
 			lastProgress = Date.now();
-			const pct = totalSize && totalSize > 0 ? ` ${Math.round((size / totalSize) * 100)} %` : "";
+			if (phase === "parse" && typeof size === "number") {
+				consumed = size;
+				if (consumed > 0) wakePump();
+			}
+			const pct = phase === "parse" && preparedBytes > 0 ? ` ${Math.round((size / preparedBytes) * 100)} %` : "";
 			this.setStatusOverlay(host, `Analyse du DXF — ${phase}${pct}…`);
 		};
 
+		const pump = (async () => {
+			let sent = 0;
+			const stream = createReadStream(preparedPath, { highWaterMark: STREAM_CHUNK_BYTES });
+			try {
+				for await (const chunk of stream) {
+					while (!stopped && sent - consumed > STREAM_WINDOW_BYTES) {
+						await new Promise<void>((resolve) => {
+							wake = resolve;
+						});
+					}
+					if (stopped) return;
+					const buf = chunk as Buffer;
+					const buffer =
+						buf.byteOffset === 0 && buf.buffer.byteLength === buf.byteLength
+							? (buf.buffer as ArrayBuffer)
+							: (buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer);
+					worker.postMessage({ signature: "DxfWorkerMsg", seq: 0, type: "CHUNK", data: { buf: buffer } }, [
+						buffer,
+					]);
+					sent += buf.byteLength;
+				}
+				if (!stopped) worker.postMessage({ signature: "DxfWorkerMsg", seq: 0, type: "END" });
+			} catch (e) {
+				if (!stopped) {
+					console.error("VikiCAD Viewer : envoi du flux DXF interrompu", e);
+					stop();
+				}
+			} finally {
+				stream.destroy();
+			}
+		})();
+
 		try {
+			// `Load` poste la demande au worker puis attend la scène : la pompe tourne
+			// pendant cette attente, sur le même fil, sans le bloquer (I/O asynchrones).
 			const load = viewer.Load({
-				url,
+				url: "vikicad-stream:prepared",
 				fonts,
 				progressCbk,
-				workerFactory: makeWorker
-					? () => {
-							const w = makeWorker();
-							this.worker = w;
-							return w;
-					  }
-					: null,
+				workerFactory: () => worker,
 			});
+			void pump;
 			const outcome = await Promise.race([load.then((): LoadOutcome => "ok"), aborted]);
 			if (outcome === "ok") return "ok";
-			// Le worker est terminé : sa requête ne répondra jamais, on n'attend pas.
+			// Le worker est terminé : sa réponse ne viendra jamais, on n'attend pas.
 			load.catch(() => undefined);
 			return "timeout";
 		} finally {
 			window.clearInterval(watchdog);
+			this.pumpStop = null;
+			if (!stopped) wakePump();
 			this.worker = null;
 		}
 	}

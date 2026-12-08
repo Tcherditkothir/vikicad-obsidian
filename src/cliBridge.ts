@@ -3,7 +3,7 @@ import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { pathToFileURL } from "url";
-import { validateDxfText } from "./dxfValidate";
+import { prepareDxfArtifact } from "./dxfPrepFile";
 
 export interface ConversionResult {
 	outputPath: string;
@@ -111,6 +111,15 @@ function stampOf(path: string): FileStamp {
 
 function cacheKey(logicalId: string): string {
 	return createHash("sha1").update(logicalId).digest("hex").slice(0, 16);
+}
+
+/**
+ * Clé de cache d'un CHEMIN de fichier (le DXF converti, par exemple) : le même
+ * calcul que les conversions, exposé pour que l'artefact préparé vive à côté de
+ * son DXF source dans le cache.
+ */
+export function cacheKeyOf(path: string): string {
+	return cacheKey(path);
 }
 
 function metaPath(cacheDir: string, key: string): string {
@@ -240,10 +249,23 @@ function assertSvgContent(text: string, toolName: string, log: string): void {
  * Contrôle d'un DXF produit par une conversion, AVANT de le cacher ou de
  * l'afficher. Un DXF refusé est supprimé : il ne doit jamais entrer dans le
  * cache, ni être donné au lecteur (qui boucle dessus et gèle Obsidian).
+ *
+ * Le contrôle se fait EN FLUX et, au passage, il écrit l'artefact préparé
+ * (`prepareDxfArtifact`) : une seule passe sert au verdict ET à l'affichage qui
+ * suit. Mesuré le 2026-12-07 : lire les 421 Mo du plan de Montréal d'un bloc
+ * pour les valider bloquait le fil principal 3,4 s — exactement le trou que la
+ * lecture par tranches doit supprimer.
  */
-function assertUsableDxf(dxfPath: string, label: string, log: string): void {
-	const verdict = validateDxfText(readFileSync(dxfPath, "utf-8"));
-	if (verdict.ok) return;
+async function assertUsableDxf(
+	cacheDir: string,
+	dxfPath: string,
+	label: string,
+	log: string
+): Promise<void> {
+	const { meta } = await prepareDxfArtifact(dxfPath, cacheDir, cacheKeyOf(dxfPath));
+	if (meta.verdict.ok) return;
+
+	const verdict = meta.verdict;
 	rmSync(dxfPath, { force: true });
 	throw new ConversionError(`${label} a produit un DXF inutilisable — ${verdict.reason}`, log, "unusable");
 }
@@ -315,7 +337,7 @@ export async function convertVkdToDxf(
 	const dxfPath = join(cacheDir, `${key}.dxf`);
 	const { stdout, stderr } = await execFileP(tools.vikicadCliPath, ["export", sourcePath, dxfPath]);
 	if (!existsSync(dxfPath)) throw new ConversionError("vikiCAD n'a pas produit de DXF", stdout + stderr);
-	assertUsableDxf(dxfPath, "vikiCAD", stderr);
+	await assertUsableDxf(cacheDir, dxfPath, "vikiCAD", stderr);
 	writeMeta(cacheDir, key, [sourcePath], true);
 	return { outputPath: dxfPath, fromCache: false, log: stderr };
 }
@@ -403,7 +425,7 @@ export async function convertEagleToDxf(
 		throw new ConversionError(jsonMsg ? jsonMsg[1] : ce.message, `${log}\n${ce.log ?? ""}`.trim());
 	}
 	if (!existsSync(dxfPath)) throw new ConversionError("vikiCAD n'a pas produit de DXF depuis le fichier EAGLE", log);
-	assertUsableDxf(dxfPath, "vikiCAD (EAGLE)", log);
+	await assertUsableDxf(cacheDir, dxfPath, "vikiCAD (EAGLE)", log);
 	writeMeta(cacheDir, key, [sourcePath], true);
 	return { outputPath: dxfPath, fromCache: false, log };
 }
@@ -448,7 +470,7 @@ export async function convertDwgToDxf(
 	try {
 		const { stdout, stderr } = await execFileP(tools.dwg2dxfPath, ["-o", dxfPath, sourcePath]);
 		if (!existsSync(dxfPath)) throw new ConversionError("dwg2dxf n'a pas produit de DXF", stdout + stderr);
-		assertUsableDxf(dxfPath, "dwg2dxf", stderr);
+		await assertUsableDxf(cacheDir, dxfPath, "dwg2dxf", stderr);
 		writeMeta(cacheDir, key, [sourcePath], true);
 		return { outputPath: dxfPath, fromCache: false, log: stderr };
 	} catch (primaryErr) {
@@ -461,7 +483,7 @@ export async function convertDwgToDxf(
 			const exportRes = await execFileP(tools.vikicadCliPath, ["export", vkdPath, dxfPath]);
 			log += exportRes.stdout + exportRes.stderr;
 			if (!existsSync(dxfPath)) throw new ConversionError("vikiCAD n'a pas produit de DXF", log);
-			assertUsableDxf(dxfPath, "vikiCAD", log);
+			await assertUsableDxf(cacheDir, dxfPath, "vikiCAD", log);
 			writeMeta(cacheDir, key, [sourcePath], true);
 			// Le .vkd intermédiaire (35 Mo sur un plan de bâtiment) n'est pas
 			// l'artefact du cache : le DXF l'est. On le supprime, avec son
